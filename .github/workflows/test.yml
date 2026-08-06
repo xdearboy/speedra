@@ -9,7 +9,7 @@ on:
 jobs:
   test:
     name: Lint, Typecheck & Tests
-    runs-on: [ self-hosted, Linux, X64, kubernetes, speedra ]
+    runs-on: speedra-runners
 
     steps:
       - name: Checkout repository
