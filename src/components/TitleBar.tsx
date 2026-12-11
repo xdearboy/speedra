@@ -1,26 +1,7 @@
 ﻿import { Box, Text } from 'ink';
-import { createRequire } from 'node:module';
 import type React from 'react';
 
-declare const APP_BUILD_VERSION: string | undefined;
-
-interface PackageJson {
-  version?: string;
-}
-
-function getAppVersion(): string {
-  if (typeof APP_BUILD_VERSION === 'string' && APP_BUILD_VERSION.length > 0) {
-    return APP_BUILD_VERSION;
-  }
-
-  const require = createRequire(import.meta.url);
-  try {
-    const pkg = require('../../package.json') as PackageJson;
-    return pkg.version ?? 'unknown';
-  } catch {
-    return 'unknown';
-  }
-}
+import { getAppVersion } from '../version.js';
 
 const APP_VERSION = getAppVersion();
 const APP_TAGLINE = 'latency & throughput radar';

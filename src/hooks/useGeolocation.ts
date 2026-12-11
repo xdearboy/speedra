@@ -1,5 +1,6 @@
 ﻿import { useEffect, useRef, useState } from 'react';
 import type { ServerConfig } from '../config/servers.js';
+import { serverKey } from '../config/servers.js';
 import { haversineDistance } from '../services/geolocation/distance.js';
 import type { ASNInfo, Location } from '../services/geolocation/ip-lookup.js';
 import { getUserASN, getUserLocation } from '../services/geolocation/ip-lookup.js';
@@ -15,7 +16,7 @@ export function computeDistances(
 ): EnrichedServer[] {
   const enriched: EnrichedServer[] = servers.map(server => {
     const distance =
-      userLocation && server.location
+      userLocation && server.location && server.location.countryCode !== 'XX'
         ? haversineDistance(
             userLocation.latitude,
             userLocation.longitude,
@@ -24,9 +25,9 @@ export function computeDistances(
           )
         : null;
 
-    const ping = pingMap.get(server.ip) ?? null;
+    const ping = pingMap.get(serverKey(server)) ?? null;
 
-    const probed = pingMap.has(server.ip);
+    const probed = pingMap.has(serverKey(server));
     const status: EnrichedServer['status'] = probed
       ? ping !== null
         ? 'online'
@@ -44,8 +45,8 @@ export function computeDistances(
 
   const withScore: EnrichedServer[] = enriched.map(server => {
     const normDist =
-      maxDist !== null && server.distance !== null ? server.distance / maxDist : null;
-    const normPing = maxPing !== null && server.ping !== null ? server.ping / maxPing : null;
+      maxDist !== null && server.distance !== null ? (maxDist === 0 ? 0 : server.distance / maxDist) : null;
+    const normPing = maxPing !== null && server.ping !== null ? (maxPing === 0 ? 0 : server.ping / maxPing) : null;
 
     let score: number | null = null;
     if (normDist !== null && normPing !== null) {
@@ -66,11 +67,9 @@ export function computeDistances(
     return (a.distance ?? Infinity) - (b.distance ?? Infinity);
   });
 
-  if (withScore.length > 0) {
-    const first = withScore[0];
-    if (first.score !== null || first.distance !== null) {
-      withScore[0] = { ...first, isNearest: true };
-    }
+  const firstOnline = withScore.findIndex(s => s.status === 'online');
+  if (firstOnline >= 0) {
+    withScore[firstOnline] = { ...withScore[firstOnline], isNearest: true };
   }
 
   return withScore;

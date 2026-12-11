@@ -1,5 +1,6 @@
 ﻿import { Box, Text } from 'ink';
 import type React from 'react';
+import { serverKey } from '../config/servers.js';
 import { getSpeedColor } from '../services/theme/colors.js';
 import { SYMBOLS } from '../services/theme/symbols.js';
 import type { CombinedResult } from '../types.js';
@@ -135,7 +136,7 @@ export function ResultsTable({ results }: Props): React.JSX.Element {
     <Box flexDirection="column" marginY={1}>
       {rows.map(result => {
         const server = result.server ?? result.upload?.server ?? result.download?.server;
-        return <ServerCard key={server?.ip ?? 'unknown'} result={result} />;
+        return <ServerCard key={server ? serverKey(server) : 'unknown'} result={result} />;
       })}
     </Box>
   );

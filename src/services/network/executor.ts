@@ -50,9 +50,9 @@ function buildArgs(server: ServerConfig, options: Required<ExecutorOptions>): st
   return args;
 }
 
-function resolveOptions(options?: ExecutorOptions): Required<ExecutorOptions> {
+function resolveOptions(server: ServerConfig, options?: ExecutorOptions): Required<ExecutorOptions> {
   return {
-    port: options?.port ?? DEFAULT_PORT,
+    port: options?.port ?? server.port ?? DEFAULT_PORT,
     parallel: options?.parallel ?? DEFAULT_PARALLEL,
     time: options?.time ?? DEFAULT_TIME,
     reverse: options?.reverse ?? false,
@@ -94,7 +94,7 @@ export class Iperf3Executor {
   private currentProcess: Subprocess | null = null;
 
   async execute(server: ServerConfig, options?: ExecutorOptions): Promise<ExecutorResult> {
-    const resolved = resolveOptions(options);
+    const resolved = resolveOptions(server, options);
     const args = buildArgs(server, resolved);
     const startTime = Date.now();
 
@@ -131,7 +131,7 @@ export class Iperf3Executor {
     options: ExecutorOptions,
     onProgress: (update: ProgressUpdate) => void
   ): Promise<ExecutorResult> {
-    const resolved = resolveOptions(options);
+    const resolved = resolveOptions(server, options);
     const args = buildArgs(server, resolved);
     const startTime = Date.now();
 

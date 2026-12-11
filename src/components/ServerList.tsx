@@ -1,5 +1,6 @@
 ﻿import { Box, Text } from 'ink';
 import type React from 'react';
+import { serverKey } from '../config/servers.js';
 import type { EnrichedServer } from '../types.js';
 import { ServerItem } from './ServerItem.js';
 
@@ -41,9 +42,9 @@ export function ServerList({
         const globalIndex = pageStart + idx;
         return (
           <ServerItem
-            key={server.ip}
+            key={serverKey(server)}
             server={server}
-            selected={selected.has(server.ip)}
+            selected={selected.has(serverKey(server))}
             focused={globalIndex === focusedIndex}
             onSelect={() => { }}
           />

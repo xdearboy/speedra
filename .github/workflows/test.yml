@@ -10,6 +10,9 @@ jobs:
   test:
     name: Lint, Typecheck & Tests
     runs-on: speedra-runners
+    strategy:
+      matrix:
+        node: ["22.12.0", "24.x"]
 
     steps:
       - name: Checkout repository
@@ -18,7 +21,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20.x"
+          node-version: ${{ matrix.node }}
           cache: "npm"
 
       - name: Install dependencies
@@ -32,3 +35,8 @@ jobs:
 
       - name: Tests
         run: npm test
+
+      - name: Build and verify CLI
+        run: |
+          npm run build
+          test "$(node ./dist/index.js --version)" = "speedra v$(node -p 'require("./package.json").version')"

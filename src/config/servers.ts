@@ -467,3 +467,8 @@ export const DEFAULT_SERVERS: ServerConfig[] = [
     isNearest: false,
   },
 ];
+
+/** Identifies a test endpoint without collapsing ports on the same host. */
+export function serverKey(server: Pick<ServerConfig, 'ip' | 'port'>): string {
+  return JSON.stringify([server.ip.toLowerCase(), server.port]);
+}

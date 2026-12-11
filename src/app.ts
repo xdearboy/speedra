@@ -50,7 +50,13 @@ export class Application {
 
   async run(): Promise<void> {
     enterAlternateScreen();
-    this._inkInstance = render(createElement(App, { autoStartMode: this.autoStartMode, targetAsn: this.targetAsn })) as InkInstance;
+    this._inkInstance = render(
+      createElement(App, {
+        autoStartMode: this.autoStartMode,
+        targetAsn: this.targetAsn,
+        initialServers: this.servers,
+      })
+    ) as InkInstance;
     await this._inkInstance.waitUntilExit();
     await this.shutdown();
   }

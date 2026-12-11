@@ -1,4 +1,5 @@
 ﻿import { createConnection } from 'node:net';
+import { serverKey } from '../../config/servers.js';
 
 export function tcpPing(host: string, port = 5201, timeoutMs = 2000): Promise<number | null> {
   return new Promise(resolve => {
@@ -27,7 +28,7 @@ export async function pingAll(
   servers: Array<{ ip: string; port: number }>
 ): Promise<Map<string, number | null>> {
   const results = await Promise.all(
-    servers.map(async s => ({ ip: s.ip, latency: await tcpPing(s.ip, s.port) }))
+    servers.map(async s => ({ key: serverKey(s), latency: await tcpPing(s.ip, s.port) }))
   );
-  return new Map(results.map(r => [r.ip, r.latency]));
+  return new Map(results.map(r => [r.key, r.latency]));
 }

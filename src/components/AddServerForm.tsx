@@ -1,6 +1,7 @@
 import { Box, Text, useInput } from 'ink';
 import type React from 'react';
 import { useCallback, useState } from 'react';
+import { parseServerHost, parseServerPort } from '../services/config/endpoint.js';
 
 const CAT = {
   lavender: '#b4befe',
@@ -21,7 +22,7 @@ interface AddServerFormProps {
 
 export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React.JSX.Element {
   const [host, setHost] = useState('');
-  const [port, setPort] = useState('5201');
+  const [port, setPort] = useState('');
   const [name, setName] = useState('');
   const [savePermanently, setSavePermanently] = useState(true);
   const [focused, setFocused] = useState<FormField>('host');
@@ -31,27 +32,11 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
   const handleSubmit = useCallback(async (): Promise<void> => {
     setError(null);
 
-    if (!host.trim()) {
-      setError('Host cannot be empty.');
-      return;
-    }
-    const ipPattern = /^(\d{1,3}\.){3}\d{1,3}$/;
-    const hostnamePattern =
-      /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
-    if (!ipPattern.test(host) && !hostnamePattern.test(host)) {
-      setError('Invalid host. Use IP address or hostname.');
-      return;
-    }
-
-    const portNum = parseInt(port, 10);
-    if (Number.isNaN(portNum) || portNum < 1 || portNum > 65535) {
-      setError('Invalid port. Use 1-65535.');
-      return;
-    }
-
     setSubmitting(true);
     try {
-      await onSubmit(host, parseInt(port, 10), name || `${host}:${port}`, savePermanently);
+      const parsedHost = parseServerHost(host);
+      const parsedPort = parseServerPort(port || '5201');
+      await onSubmit(parsedHost, parsedPort, name.trim(), savePermanently);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       setError(message);
@@ -81,36 +66,29 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
       return;
     }
 
-    if (input === 'y' || input === 'Y') {
-      if (focused === 'save') {
-        setSavePermanently(true);
-      }
+    if (focused === 'save') {
+      if (input === 'y' || input === 'Y') setSavePermanently(true);
+      if (input === 'n' || input === 'N') setSavePermanently(false);
       return;
     }
 
-    if (input === 'n' || input === 'N') {
-      if (focused === 'save') {
-        setSavePermanently(false);
-      }
-      return;
-    }
-
+    const printable = input.length > 0 && !key.ctrl && !key.meta && [...input].every(char => char >= ' ' && char !== '\x7f');
     if (focused === 'host') {
-      if (key.backspace) {
+      if (key.backspace || key.delete) {
         setHost(h => h.slice(0, -1));
-      } else if (input && input.length === 1) {
+      } else if (printable) {
         setHost(h => h + input);
       }
     } else if (focused === 'port') {
-      if (key.backspace) {
+      if (key.backspace || key.delete) {
         setPort(p => p.slice(0, -1));
-      } else if (input && /\d/.test(input)) {
-        setPort(p => (p.length < 5 ? p + input : p));
+      } else if (printable && /^\d+$/.test(input)) {
+        setPort(p => (p.length + input.length <= 5 ? p + input : p));
       }
     } else if (focused === 'name') {
-      if (key.backspace) {
+      if (key.backspace || key.delete) {
         setName(n => n.slice(0, -1));
-      } else if (input && input.length === 1) {
+      } else if (printable) {
         setName(n => n + input);
       }
     }
@@ -152,7 +130,7 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
           </Text>
         </Box>
         <Box flexGrow={1}>
-          <Text backgroundColor={portBg}>{port}_</Text>
+          <Text backgroundColor={portBg}>{port || '5201'}_</Text>
         </Box>
       </Box>
 
