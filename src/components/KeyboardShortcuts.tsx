@@ -1,34 +1,41 @@
-﻿import { Box, Text } from 'ink';
-import type React from 'react';
-import { Fragment } from 'react';
+import { Text } from 'ink';
+import type { AppView } from '../types.js';
 
-interface Shortcut {
-  readonly key: string;
-  readonly label: string;
-}
-
-const SHORTCUTS: ReadonlyArray<Shortcut> = [
-  { key: '↑↓', label: 'Navigate' },
-  { key: 'Space', label: 'Select' },
-  { key: 'Enter', label: 'Start' },
-  { key: 'n', label: 'Nearest' },
-  { key: 'Esc', label: 'Cancel' },
-  { key: 'r', label: 'Reset' },
-  { key: 'q', label: 'Quit' },
-] as const;
-
-export function KeyboardShortcuts(): React.JSX.Element {
-  return (
-    <Box marginTop={1}>
-      {SHORTCUTS.map(({ key, label }, index) => (
-        <Fragment key={key}>
-          {index > 0 && <Text color="#45475a"> · </Text>}
-          <Text color="#cba6f7">{key}</Text>
-          <Text color="#6c7086"> {label}</Text>
-        </Fragment>
-      ))}
-    </Box>
-  );
+export function KeyboardShortcuts({
+  view,
+  compact,
+  hasMultipleResults = false,
+}: {
+  view: AppView;
+  compact: boolean;
+  hasMultipleResults?: boolean;
+}): React.JSX.Element | null {
+  switch (view) {
+    case 'add-server':
+      return null;
+    case 'selection':
+      return compact ? (
+        <Text color="#bac2de" wrap="truncate-end">
+          ↑↓ Space ↵ n Near a Add q Quit
+        </Text>
+      ) : (
+        <Text color="#bac2de" wrap="truncate-end">
+          ↑↓ Move · Space Select · Enter Test · n Nearest · a Add · r Reset · q Quit
+        </Text>
+      );
+    case 'testing':
+      return (
+        <Text color="#bac2de" wrap="truncate-end">
+          Esc Cancel · r Reset · q Quit
+        </Text>
+      );
+    case 'results':
+      return (
+        <Text color="#bac2de" wrap="truncate-end">
+          {hasMultipleResults ? '←→ Results · ' : ''}Esc Back · r Reset · q Quit
+        </Text>
+      );
+  }
 }
 
 export default KeyboardShortcuts;

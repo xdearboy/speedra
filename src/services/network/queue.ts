@@ -10,16 +10,15 @@ export interface QueuedTest {
   direction?: 'upload' | 'download';
 }
 
-export interface TestProgress {
+export interface TestStart {
   server: ServerConfig;
-
-  update: ProgressUpdate;
-
   testIndex: number;
-
   totalTests: number;
-
   direction: 'upload' | 'download';
+}
+
+export interface TestProgress extends TestStart {
+  update: ProgressUpdate;
 }
 
 export interface TestComplete {
@@ -57,7 +56,8 @@ export class TestQueue {
 
   async processQueue(
     onProgress: (progress: TestProgress) => void,
-    onComplete: (result: TestComplete) => void
+    onComplete: (result: TestComplete) => void,
+    onStart?: (leg: TestStart) => void
   ): Promise<void> {
     if (this.running) {
       return;
@@ -68,46 +68,32 @@ export class TestQueue {
 
     const totalTests = this.queue.length;
 
-    for (let testIndex = 0; testIndex < totalTests; testIndex++) {
-      if (this.cancelled) {
-        break;
-      }
-
-      const test = this.queue[testIndex];
-
-      const executor = new Iperf3Executor();
-      this.currentExecutor = executor;
-
-      const result = await executor.executeWithProgress(
-        test.server,
-        test.options ?? {},
-        (update: ProgressUpdate) => {
-          onProgress({
-            server: test.server,
-            update,
-            testIndex,
-            totalTests,
-            direction: test.direction ?? 'upload',
-          });
+    try {
+      for (let testIndex = 0; testIndex < totalTests && !this.cancelled; testIndex++) {
+        const test = this.queue[testIndex];
+        const executor = new Iperf3Executor();
+        this.currentExecutor = executor;
+        const direction = test.direction ?? 'upload';
+        onStart?.({ server: test.server, testIndex, totalTests, direction });
+        if (this.cancelled) break;
+        const result = await executor.executeWithProgress(
+          test.server,
+          test.options ?? {},
+          update => {
+            if (!this.cancelled) {
+              onProgress({ server: test.server, update, testIndex, totalTests, direction });
+            }
+          }
+        );
+        this.currentExecutor = null;
+        if (!this.cancelled) {
+          onComplete({ server: test.server, result, testIndex, totalTests, direction });
         }
-      );
-
-      this.currentExecutor = null;
-
-      onComplete({
-        server: test.server,
-        result,
-        testIndex,
-        totalTests,
-        direction: test.direction ?? 'upload',
-      });
-
-      if (this.cancelled) {
-        break;
       }
+    } finally {
+      this.currentExecutor = null;
+      this.running = false;
     }
-
-    this.running = false;
   }
 
   cancel(): void {

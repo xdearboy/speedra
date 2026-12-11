@@ -1,5 +1,6 @@
-﻿import { useCallback, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ServerConfig } from '../config/servers.js';
+import { serverKey } from '../config/servers.js';
 import type { TestComplete } from '../services/network/queue.js';
 import { TestQueue } from '../services/network/queue.js';
 import { Parser } from '../services/parser/index.js';
@@ -47,8 +48,9 @@ export interface UseTestRunnerReturn {
   running: boolean;
   currentTest: CurrentTest | null;
   results: Map<string, CombinedResult>;
-  runTests: (servers: ReadonlyArray<ServerConfig>) => Promise<void>;
+  runTests: (servers: ReadonlyArray<ServerConfig>) => Promise<boolean>;
   cancelTests: () => void;
+  resetTests: () => void;
 }
 
 export function useTestRunner(): UseTestRunnerReturn {
@@ -60,9 +62,16 @@ export function useTestRunner(): UseTestRunnerReturn {
 
   const queueRef = useRef<TestQueue | null>(null);
 
-  const runTests = useCallback(async (servers: ReadonlyArray<ServerConfig>): Promise<void> => {
-    if (queueRef.current !== null) return;
-    if (!servers || servers.length === 0) return;
+  useEffect(
+    () => () => {
+      queueRef.current?.cancel();
+      queueRef.current = null;
+    },
+    []
+  );
+
+  const runTests = useCallback(async (servers: ReadonlyArray<ServerConfig>): Promise<boolean> => {
+    if (queueRef.current !== null || servers.length === 0) return false;
 
     const queue = new TestQueue();
     queueRef.current = queue;
@@ -72,65 +81,92 @@ export function useTestRunner(): UseTestRunnerReturn {
       queue.enqueue({ server, direction: 'upload' });
     }
 
-    setState(s => ({ ...s, running: true, currentTest: null }));
+    // Results belong to the current run. All selected endpoints still appear together.
+    setState({ running: true, currentTest: null, results: new Map() });
 
     const TEST_DURATION = 10;
 
-    await queue.processQueue(
-      progress => {
-        const { server, update, testIndex, totalTests, direction } = progress;
-        const { intervalBandwidthMbps, elapsed } = update;
-        const pct = Math.min(100, Math.round((elapsed / TEST_DURATION) * 100));
+    try {
+      await queue.processQueue(
+        progress => {
+          if (queueRef.current !== queue) return;
+          const { server, update, testIndex, totalTests, direction } = progress;
+          const { intervalBandwidthMbps, elapsed } = update;
+          const pct = Math.min(100, Math.round((elapsed / TEST_DURATION) * 100));
 
-        setState(s => {
-          const prevIntervalData =
-            s.currentTest?.server?.ip === server.ip && s.currentTest?.direction === direction
-              ? s.currentTest.intervalData
-              : [];
+          setState(s => {
+            const prevIntervalData =
+              s.currentTest &&
+              serverKey(s.currentTest.server) === serverKey(server) &&
+              s.currentTest.direction === direction
+                ? s.currentTest.intervalData
+                : [];
 
-          return {
+            return {
+              ...s,
+              currentTest: {
+                server,
+                progress: pct,
+                currentBandwidth: intervalBandwidthMbps,
+                elapsed,
+                intervalData: [...prevIntervalData, intervalBandwidthMbps],
+                testIndex,
+                totalTests,
+                direction,
+              },
+            };
+          });
+        },
+
+        completion => {
+          if (queueRef.current !== queue) return;
+          const testResult = buildTestResult(completion);
+
+          setState(s => {
+            const key = serverKey(completion.server);
+            const prev = s.results.get(key) ?? {
+              server: completion.server,
+              success: false,
+            };
+            const updated: CombinedResult = {
+              ...prev,
+              server: completion.server,
+              [completion.direction]: testResult,
+              success:
+                completion.direction === 'download'
+                  ? (prev.upload?.success ?? false) && testResult.success
+                  : (prev.download?.success ?? false) && testResult.success,
+            };
+            return {
+              ...s,
+              results: new Map(s.results).set(key, updated),
+            };
+          });
+        },
+        leg => {
+          if (queueRef.current !== queue) return;
+          setState(s => ({
             ...s,
             currentTest: {
-              server,
-              progress: pct,
-              currentBandwidth: intervalBandwidthMbps,
-              elapsed,
-              intervalData: [...prevIntervalData, intervalBandwidthMbps],
-              testIndex,
-              totalTests,
-              direction,
+              ...leg,
+              progress: 0,
+              currentBandwidth: null,
+              elapsed: 0,
+              intervalData: [],
             },
-          };
-        });
-      },
-
-      completion => {
-        const testResult = buildTestResult(completion);
-
-        setState(s => {
-          const prev = s.results.get(completion.server.ip) ?? {
-            server: completion.server,
-            success: false,
-          };
-          const updated: CombinedResult = {
-            ...prev,
-            server: completion.server,
-            [completion.direction]: testResult,
-            success:
-              completion.direction === 'download'
-                ? (prev.upload?.success ?? false) && testResult.success
-                : testResult.success,
-          };
-          return {
-            ...s,
-            results: new Map(s.results).set(completion.server.ip, updated),
-          };
-        });
+          }));
+        }
+      );
+      return queueRef.current === queue;
+    } catch (error) {
+      if (queueRef.current === queue) throw error;
+      return false;
+    } finally {
+      if (queueRef.current === queue) {
+        queueRef.current = null;
+        setState(s => ({ ...s, running: false, currentTest: null }));
       }
-    );
-
-    queueRef.current = null;
-    setState(s => ({ ...s, running: false, currentTest: null }));
+    }
   }, []);
 
   const cancelTests = useCallback((): void => {
@@ -141,11 +177,17 @@ export function useTestRunner(): UseTestRunnerReturn {
     setState(s => ({ ...s, running: false, currentTest: null }));
   }, []);
 
+  const resetTests = useCallback((): void => {
+    cancelTests();
+    setState(s => ({ ...s, results: new Map() }));
+  }, [cancelTests]);
+
   return {
     running: state.running,
     currentTest: state.currentTest,
     results: state.results,
     runTests,
     cancelTests,
+    resetTests,
   };
 }

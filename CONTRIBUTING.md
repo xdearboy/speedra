@@ -15,7 +15,7 @@ Thanks for your interest in contributing! This guide covers everything you need 
 
 ### Prerequisites
 
-- **Node.js** 18 or later — [nodejs.org](https://nodejs.org)
+- **Node.js** 22.12+ on 22.x, or 24+ — [nodejs.org](https://nodejs.org)
 - **iperf3** installed and available in `PATH` (required to run integration tests)
 - **npm** 9 or later (bundled with Node.js)
 

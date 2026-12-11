@@ -1,26 +1,7 @@
 ﻿import { Box, Text } from 'ink';
-import { createRequire } from 'node:module';
 import type React from 'react';
 
-declare const APP_BUILD_VERSION: string | undefined;
-
-interface PackageJson {
-  version?: string;
-}
-
-function getAppVersion(): string {
-  if (typeof APP_BUILD_VERSION === 'string' && APP_BUILD_VERSION.length > 0) {
-    return APP_BUILD_VERSION;
-  }
-
-  const require = createRequire(import.meta.url);
-  try {
-    const pkg = require('../../package.json') as PackageJson;
-    return pkg.version ?? 'unknown';
-  } catch {
-    return 'unknown';
-  }
-}
+import { getAppVersion } from '../version.js';
 
 const APP_VERSION = getAppVersion();
 const APP_TAGLINE = 'latency & throughput radar';
@@ -72,7 +53,13 @@ function sampleGradient(t: number): string {
 const maxWidth = Math.max(...LINES.map(l => l.length));
 const totalRows = LINES.length;
 
-export function TitleBar(): React.JSX.Element {
+export function TitleBar({ compact = false }: { compact?: boolean } = {}): React.JSX.Element {
+  if (compact)
+    return (
+      <Text bold color="#cba6f7" wrap="truncate-end">
+        speedra v{APP_VERSION}
+      </Text>
+    );
   return (
     <Box flexDirection="column" alignItems="flex-start" marginBottom={1}>
       {LINES.map((line, row) => (

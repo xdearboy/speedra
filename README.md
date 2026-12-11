@@ -1,8 +1,8 @@
 # speedra
 
 [![npm version](https://img.shields.io/npm/v/speedra.svg)](https://www.npmjs.com/package/speedra)
-[![CI](https://github.com/xdearboy/speedra/actions/workflows/release.yml/badge.svg)](https://github.com/xdearboy/speedra/actions/workflows/release.yml)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org)
+[![CI](https://github.com/xdearboy/speedra/actions/workflows/test.yml/badge.svg)](https://github.com/xdearboy/speedra/actions/workflows/test.yml)
+[![Node.js](https://img.shields.io/badge/node-22.12%2B%20%7C%2024%2B-brightgreen.svg)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A beautiful, modern TUI-based CLI tool for network speed testing using iperf3. Test your connection against multiple servers with real-time progress, geolocation-aware server ranking, and Catppuccin Mocha visuals.
@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/xdearboy/speedra/main/scripts/run-l
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/xdearboy/speedra/main/scripts/install.sh)
 ```
-### Via npm (requires Node.js ≥ 18)
+### Via npm (requires Node.js 22.12+ on 22.x, or 24+)
 
 ```bash
 npm install -g speedra
@@ -121,6 +121,7 @@ winget install ESnet.iperf3
 
 ```bash
 speedra           # launch TUI
+speedra --help    # show flags and examples
 speedra --version # print version
 speedra -v        # same
 speedra --nearest # auto-start nearest server test
@@ -242,7 +243,7 @@ All tests use 8 parallel TCP streams (`-P 8`) for accurate throughput measuremen
 
 ## Requirements
 
-- **Node.js** 18+ (npm install) or no requirements (standalone binary)
+- **Node.js** 22.12+ on 22.x, or 24+ (npm install) or no requirements (standalone binary)
 - **iperf3** — auto-installed on first run if missing
 - Terminal: 80×24 minimum
 
@@ -251,9 +252,9 @@ All tests use 8 parallel TCP streams (`-P 8`) for accurate throughput measuremen
 **`speedra: command not found`** after global install:
 
 ```bash
-npm bin -g   # find the bin directory
+printf '%s/bin\n' "$(npm prefix -g)"  # macOS/Linux
 # add it to PATH in ~/.bashrc or ~/.zshrc
-export PATH="$(npm bin -g):$PATH"
+export PATH="$(npm prefix -g)/bin:$PATH"
 ```
 
 **Connection refused / test fails:**

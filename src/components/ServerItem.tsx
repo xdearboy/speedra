@@ -29,13 +29,14 @@ interface Props {
   server: EnrichedServer;
   selected?: boolean;
   focused?: boolean;
-  onSelect?: () => void;
+  compact?: boolean;
 }
 
 export function ServerItem({
   server,
   selected = false,
   focused = false,
+  compact = false,
 }: Props): React.JSX.Element {
   const { ip, port, location, asn, distance, ping, isNearest, name, status } = server;
 
@@ -64,10 +65,29 @@ export function ServerItem({
       <Text color={CAT.red}>✗ offline</Text>
     ) : null;
 
+  const endpoint = `${ip.includes(':') ? `[${ip}]` : ip}:${port}`;
+  if (compact) {
+    const health = isOffline
+      ? 'offline'
+      : status === 'checking'
+        ? 'checking'
+        : ping === null
+          ? 'online'
+          : `${ping}ms`;
+    return (
+      <Text wrap="truncate-end" color={focused ? CAT.lavender : CAT.subtext1}>
+        {focused ? '>' : ' '} {selected ? '[x]' : '[ ]'} {health} {name ?? ip} · {endpoint}
+      </Text>
+    );
+  }
+
   return (
     <Box flexDirection="column" marginBottom={1}>
       <Box flexDirection="row" gap={1} alignItems="center">
-        <Text color={checkboxColor}>{checkboxChar}</Text>
+        <Text color={checkboxColor}>
+          {focused ? '> ' : '  '}
+          {checkboxChar}
+        </Text>
         {isNearest && !isOffline ? (
           <Text color={CAT.yellow}>⭐</Text>
         ) : (
@@ -87,9 +107,7 @@ export function ServerItem({
       </Box>
 
       <Box flexDirection="row" gap={2} paddingLeft={4}>
-        <Text color={CAT.surface2}>
-          {ip}:{port}
-        </Text>
+        <Text color={CAT.surface2}>{endpoint}</Text>
         {!isOffline && distSymbol && distance != null && (
           <Text color={distColor}>
             {distSymbol} {Math.round(distance)} km

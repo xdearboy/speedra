@@ -71,9 +71,10 @@ function ProgressBar({ percent }: ProgressBarProps): React.JSX.Element {
 
 interface Props {
   test: CurrentTest;
+  compact?: boolean;
 }
 
-export function ProgressView({ test }: Props): React.JSX.Element {
+export function ProgressView({ test, compact = false }: Props): React.JSX.Element {
   const {
     server,
     progress,
@@ -98,19 +99,15 @@ export function ProgressView({ test }: Props): React.JSX.Element {
   }, []);
 
   const TEST_DURATION = 10;
-  const displayElapsed = elapsed > 0 ? elapsed : timerElapsed;
-  const displayProgress =
-    progress > 0 ? progress : Math.min(99, Math.round((timerElapsed / TEST_DURATION) * 100));
-
-  // Estimate remaining based on progress rate, not hardcoded duration
-  const effectiveElapsed = displayElapsed > 0 ? displayElapsed : 1;
-  const estimatedTotal =
-    displayProgress > 0 && displayProgress < 100
-      ? (effectiveElapsed / displayProgress) * 100
-      : TEST_DURATION;
-  const remaining = Math.max(0, estimatedTotal - effectiveElapsed);
+  const displayElapsed = Math.max(elapsed, timerElapsed);
+  const displayProgress = Math.min(
+    99,
+    Math.max(progress, Math.round((displayElapsed / TEST_DURATION) * 100))
+  );
   const remainingLabel =
-    displayProgress >= 100 ? 'Done' : formatDuration(remaining);
+    displayElapsed >= TEST_DURATION
+      ? 'Finalizing…'
+      : formatDuration(TEST_DURATION - displayElapsed);
 
   const isDownload = direction === 'download';
   const dirLabel = isDownload ? '↓ Download' : '↑ Upload';
@@ -122,6 +119,23 @@ export function ProgressView({ test }: Props): React.JSX.Element {
   const locationStr = server.location
     ? [server.location.city, server.location.country].filter(Boolean).join(', ')
     : null;
+
+  if (compact) {
+    return (
+      <Box flexDirection="column">
+        <Text bold color={dirColor} wrap="truncate-end">
+          {dirLabel} ({testIndex + 1}/{totalTests})
+        </Text>
+        <Text wrap="truncate-end">{serverName}</Text>
+        <Text wrap="truncate-end">
+          {currentBandwidth === null
+            ? 'Waiting for first sample'
+            : formatBandwidth(currentBandwidth)}
+        </Text>
+        <Text color={CAT.subtext0}>{formatDuration(displayElapsed)} elapsed</Text>
+      </Box>
+    );
+  }
 
   return (
     <Box
@@ -145,7 +159,7 @@ export function ProgressView({ test }: Props): React.JSX.Element {
           {dirLabel}
         </Text>
         <Text color={CAT.overlay2}>
-          ({testIndex}/{totalTests})
+          ({testIndex + 1}/{totalTests})
         </Text>
       </Box>
 
@@ -159,7 +173,7 @@ export function ProgressView({ test }: Props): React.JSX.Element {
               {formatBandwidth(currentBandwidth)}
             </Text>
           ) : (
-            <Text color={CAT.surface2}>—</Text>
+            <Text color={CAT.subtext0}>Waiting for first sample</Text>
           )}
         </Box>
         <Box flexDirection="row" gap={1}>
@@ -178,10 +192,11 @@ export function ProgressView({ test }: Props): React.JSX.Element {
           <Sparkline data={intervalData} color={sparkColor} />
           {intervalData.length >= 2 && (
             <Text color={CAT.overlay1}>
-              {(intervalData[intervalData.length - 1] ?? 0) >
-              (intervalData[intervalData.length - 2] ?? 0)
-                ? '↗'
-                : '↘'}
+              {intervalData[intervalData.length - 1] === intervalData[intervalData.length - 2]
+                ? '→'
+                : intervalData[intervalData.length - 1] > intervalData[intervalData.length - 2]
+                  ? '↗'
+                  : '↘'}
             </Text>
           )}
         </Box>
