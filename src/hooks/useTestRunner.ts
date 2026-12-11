@@ -81,11 +81,8 @@ export function useTestRunner(): UseTestRunnerReturn {
       queue.enqueue({ server, direction: 'upload' });
     }
 
-    setState(s => {
-      const results = new Map(s.results);
-      for (const server of servers) results.delete(serverKey(server));
-      return { running: true, currentTest: null, results };
-    });
+    // Results belong to the current run. All selected endpoints still appear together.
+    setState({ running: true, currentTest: null, results: new Map() });
 
     const TEST_DURATION = 10;
 
@@ -145,6 +142,19 @@ export function useTestRunner(): UseTestRunnerReturn {
               results: new Map(s.results).set(key, updated),
             };
           });
+        },
+        leg => {
+          if (queueRef.current !== queue) return;
+          setState(s => ({
+            ...s,
+            currentTest: {
+              ...leg,
+              progress: 0,
+              currentBandwidth: null,
+              elapsed: 0,
+              intervalData: [],
+            },
+          }));
         }
       );
       return queueRef.current === queue;

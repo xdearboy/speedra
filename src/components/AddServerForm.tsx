@@ -14,13 +14,19 @@ const CAT = {
 } as const;
 
 type FormField = 'host' | 'port' | 'name' | 'save';
+const FIELDS: readonly FormField[] = ['host', 'port', 'name', 'save'];
 
 interface AddServerFormProps {
   onSubmit: (ip: string, port: number, name: string, persist: boolean) => Promise<void>;
   onCancel: () => void;
+  compact?: boolean;
 }
 
-export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React.JSX.Element {
+export function AddServerForm({
+  onSubmit,
+  onCancel,
+  compact = false,
+}: AddServerFormProps): React.JSX.Element {
   const [host, setHost] = useState('');
   const [port, setPort] = useState('');
   const [name, setName] = useState('');
@@ -32,10 +38,25 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
   const handleSubmit = useCallback(async (): Promise<void> => {
     setError(null);
 
+    let parsedHost: string;
+    let parsedPort: number;
+    try {
+      parsedHost = parseServerHost(host);
+    } catch (error) {
+      setFocused('host');
+      setError(error instanceof Error ? error.message : 'Invalid host');
+      return;
+    }
+    try {
+      parsedPort = parseServerPort(port || '5201');
+    } catch (error) {
+      setFocused('port');
+      setError(error instanceof Error ? error.message : 'Invalid port');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const parsedHost = parseServerHost(host);
-      const parsedPort = parseServerPort(port || '5201');
       await onSubmit(parsedHost, parsedPort, name.trim(), savePermanently);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
@@ -54,14 +75,14 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
     }
 
     if (key.tab || key.return) {
-      if (focused === 'host') {
-        setFocused('port');
-      } else if (focused === 'port') {
-        setFocused('name');
-      } else if (focused === 'name') {
-        setFocused('save');
-      } else if (focused === 'save' && key.return) {
+      setError(null);
+      if (key.return && focused === 'save') {
         void handleSubmit();
+      } else {
+        const step = key.tab && key.shift ? -1 : 1;
+        setFocused(
+          current => FIELDS[(FIELDS.indexOf(current) + step + FIELDS.length) % FIELDS.length]
+        );
       }
       return;
     }
@@ -72,7 +93,12 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
       return;
     }
 
-    const printable = input.length > 0 && !key.ctrl && !key.meta && [...input].every(char => char >= ' ' && char !== '\x7f');
+    const printable =
+      input.length > 0 &&
+      !key.ctrl &&
+      !key.meta &&
+      [...input].every(char => char >= ' ' && char !== '\x7f');
+    if (printable || key.backspace || key.delete) setError(null);
     if (focused === 'host') {
       if (key.backspace || key.delete) {
         setHost(h => h.slice(0, -1));
@@ -105,69 +131,91 @@ export function AddServerForm({ onSubmit, onCancel }: AddServerFormProps): React
   const saveBg = focused === 'save' ? '#1e1e2e' : undefined;
 
   return (
-    <Box flexDirection="column" marginY={1} paddingX={2}>
-      <Box marginBottom={1}>
+    <Box flexDirection="column" marginY={compact ? 0 : 1} paddingX={compact ? 0 : 2}>
+      <Box marginBottom={compact ? 0 : 1}>
         <Text bold color={CAT.sapphire}>
           ┌─ Add Custom iperf3 Server
         </Text>
       </Box>
 
-      <Box marginBottom={1} flexDirection="row" gap={1}>
-        <Box width={18}>
+      <Box marginBottom={compact ? 0 : 1} flexDirection="row" gap={1}>
+        <Box width={compact ? 8 : 18}>
           <Text color={hostColor} bold>
-            Host
+            {focused === 'host' ? '> ' : '  '}
+            {'Host'}
           </Text>
         </Box>
         <Box flexGrow={1}>
-          <Text backgroundColor={hostBg}>{host}_</Text>
+          <Text wrap="truncate-end" backgroundColor={hostBg}>
+            {host}
+            {focused === 'host' ? '_' : ''}
+          </Text>
         </Box>
       </Box>
 
-      <Box marginBottom={1} flexDirection="row" gap={1}>
-        <Box width={18}>
+      <Box marginBottom={compact ? 0 : 1} flexDirection="row" gap={1}>
+        <Box width={compact ? 8 : 18}>
           <Text color={portColor} bold>
-            Port
+            {focused === 'port' ? '> ' : '  '}
+            {'Port'}
           </Text>
         </Box>
         <Box flexGrow={1}>
-          <Text backgroundColor={portBg}>{port || '5201'}_</Text>
+          <Text wrap="truncate-end" backgroundColor={portBg}>
+            {port || '5201'}
+            {focused === 'port' ? '_' : ''}
+          </Text>
         </Box>
       </Box>
 
-      <Box marginBottom={1} flexDirection="row" gap={1}>
-        <Box width={18}>
+      <Box marginBottom={compact ? 0 : 1} flexDirection="row" gap={1}>
+        <Box width={compact ? 8 : 18}>
           <Text color={nameColor} bold>
-            Name
+            {focused === 'name' ? '> ' : '  '}
+            {'Name'}
           </Text>
         </Box>
         <Box flexGrow={1}>
-          <Text backgroundColor={nameBg} color={name ? undefined : CAT.surface1}>
+          <Text
+            wrap="truncate-end"
+            backgroundColor={nameBg}
+            color={name ? undefined : CAT.surface1}
+          >
             {name || '(optional)'}
-            {name && '_'}
+            {focused === 'name' ? '_' : ''}
           </Text>
         </Box>
       </Box>
 
-      <Box marginBottom={1} flexDirection="row" gap={1}>
-        <Box width={18}>
+      <Box marginBottom={compact ? 0 : 1} flexDirection="row" gap={1}>
+        <Box width={compact ? 8 : 18}>
           <Text color={saveColor} bold>
-            Save permanently
+            {focused === 'save' ? '> ' : '  '}
+            {compact ? 'Save?' : 'Save permanently'}
           </Text>
         </Box>
         <Box flexGrow={1}>
-          <Text backgroundColor={saveBg}>{savePermanently ? '[Y]' : '[n]'}</Text>
+          <Text wrap="truncate-end" backgroundColor={saveBg}>
+            {savePermanently ? '[Y]' : '[n]'}
+          </Text>
         </Box>
       </Box>
 
       {error && (
-        <Box marginBottom={1}>
-          <Text color={CAT.red}>✗ {error}</Text>
+        <Box marginBottom={compact ? 0 : 1}>
+          <Text color={CAT.red} wrap="truncate-end">
+            ✗ {error}
+          </Text>
         </Box>
       )}
 
       <Box marginBottom={0}>
-        <Text color={CAT.surface1}>
-          └─ {submitting ? 'Saving…' : 'Tab next · Enter confirm · Esc cancel'}
+        <Text color={CAT.subtext1} wrap="truncate-end">
+          {submitting
+            ? 'Saving…'
+            : compact
+              ? 'Tab/⇧Tab · ↵ Next/Save · Esc'
+              : 'Tab/Shift+Tab field · Enter next/save · Esc cancel'}
         </Text>
       </Box>
     </Box>

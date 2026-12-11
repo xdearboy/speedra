@@ -37,4 +37,34 @@ describe('queue cancellation', () => {
       run.mockRestore();
     }
   });
+
+  it('announces each leg before execution without waiting for a progress sample', async () => {
+    const events: string[] = [];
+    const run = vi
+      .spyOn(Iperf3Executor.prototype, 'executeWithProgress')
+      .mockImplementation(async (_server, opts) => {
+        events.push(opts.reverse ? 'execute download' : 'execute upload');
+        return { stdout: '', stderr: '', duration: 1, exitCode: 0 };
+      });
+    try {
+      const queue = new TestQueue();
+      queue.enqueue({
+        server: DEFAULT_SERVERS[0],
+        options: { reverse: true },
+        direction: 'download',
+      });
+      queue.enqueue({ server: DEFAULT_SERVERS[0], direction: 'upload' });
+      await queue.processQueue(vi.fn(), vi.fn(), leg => {
+        events.push(`start ${leg.direction} ${leg.testIndex + 1}/${leg.totalTests}`);
+      });
+      expect(events).toEqual([
+        'start download 1/2',
+        'execute download',
+        'start upload 2/2',
+        'execute upload',
+      ]);
+    } finally {
+      run.mockRestore();
+    }
+  });
 });

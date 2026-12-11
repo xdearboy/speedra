@@ -5,14 +5,27 @@ import type { Location } from '../types.js';
 interface Props {
   userLocation: Location | null;
   status: string;
+  compact?: boolean;
 }
 
-export function StatusBar({ userLocation, status }: Props): React.JSX.Element | null {
+export function StatusBar({
+  userLocation,
+  status,
+  compact = false,
+}: Props): React.JSX.Element | null {
   const locationStr = userLocation
     ? [userLocation.city, userLocation.country].filter(Boolean).join(', ')
     : null;
 
   if (!locationStr && (!status || status === 'Ready')) return null;
+
+  if (compact) {
+    return (
+      <Text color="#a6adc8" wrap="truncate-end">
+        {status && status !== 'Ready' ? status : locationStr}
+      </Text>
+    );
+  }
 
   return (
     <Box flexDirection="row" gap={2} marginBottom={1}>

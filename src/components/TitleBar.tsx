@@ -53,7 +53,13 @@ function sampleGradient(t: number): string {
 const maxWidth = Math.max(...LINES.map(l => l.length));
 const totalRows = LINES.length;
 
-export function TitleBar(): React.JSX.Element {
+export function TitleBar({ compact = false }: { compact?: boolean } = {}): React.JSX.Element {
+  if (compact)
+    return (
+      <Text bold color="#cba6f7" wrap="truncate-end">
+        speedra v{APP_VERSION}
+      </Text>
+    );
   return (
     <Box flexDirection="column" alignItems="flex-start" marginBottom={1}>
       {LINES.map((line, row) => (

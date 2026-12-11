@@ -58,6 +58,7 @@ export function App({
   const { exit } = useApp();
   const { stdout } = useStdout();
 
+  const [resultIndex, setResultIndex] = useState(0);
   const [state, setState] = useState<AppState>(() => buildInitialState(initialServers));
 
   const {
@@ -128,6 +129,7 @@ export function App({
 
   const finishTests = useCallback((completed: boolean): void => {
     if (completed) {
+      setResultIndex(0);
       setState(s => ({ ...s, view: 'results', status: 'Tests complete' }));
     }
   }, []);
@@ -155,9 +157,16 @@ export function App({
     const selectedEndpoints = state.selectedServers;
     if (running || selectedEndpoints.size === 0) return;
 
-    const serversToTest = state.servers.filter(srv => selectedEndpoints.has(serverKey(srv)) && srv.status === 'online');
+    const serversToTest = state.servers.filter(
+      srv => selectedEndpoints.has(serverKey(srv)) && srv.status === 'online'
+    );
     if (serversToTest.length === 0) {
-      setState(s => ({ ...s, view: 'selection', status: 'Ready', error: 'No selected servers are online.' }));
+      setState(s => ({
+        ...s,
+        view: 'selection',
+        status: 'Ready',
+        error: 'No selected servers are online.',
+      }));
       return;
     }
     void runTests(serversToTest).then(finishTests, failTests);
@@ -165,6 +174,7 @@ export function App({
 
   const cancelTests = useCallback((): void => {
     cancelTestRunner();
+    setResultIndex(0);
     setState(s => ({
       ...s,
       view: testResults.size > 0 ? 'results' : 'selection',
@@ -174,6 +184,7 @@ export function App({
 
   const resetResults = useCallback((): void => {
     resetTests();
+    setResultIndex(0);
     setState(prev => ({
       ...prev,
       selectedServers: new Set<string>(),
@@ -204,7 +215,8 @@ export function App({
 
   const selectNearestAndStart = useCallback((): void => {
     if (running) return;
-    const nearest = state.servers.find(srv => srv.isNearest && srv.status === 'online') ??
+    const nearest =
+      state.servers.find(srv => srv.isNearest && srv.status === 'online') ??
       state.servers.find(srv => srv.status === 'online');
     if (!nearest) {
       setError(geoLoading ? 'Waiting for server checks…' : 'No online servers found.');
@@ -236,7 +248,10 @@ export function App({
 
       setState(s => ({
         ...s,
-        servers: [...s.servers.filter(server => serverKey(server) !== serverKey(config)), newEnrichedServer],
+        servers: [
+          ...s.servers.filter(server => serverKey(server) !== serverKey(config)),
+          newEnrichedServer,
+        ],
         view: 'selection',
       }));
 
@@ -275,8 +290,9 @@ export function App({
     if (stillAllChecking) return;
 
     if (autoStartMode === 'nearest') {
-      const nearest = state.servers.find(srv => srv.isNearest && srv.status === 'online') ??
-      state.servers.find(srv => srv.status === 'online');
+      const nearest =
+        state.servers.find(srv => srv.isNearest && srv.status === 'online') ??
+        state.servers.find(srv => srv.status === 'online');
       if (!nearest) {
         autoStartedRef.current = true;
         setError('No online servers found.');
@@ -287,7 +303,8 @@ export function App({
       return;
     }
 
-    const nearest = state.servers.find(srv => srv.isNearest && srv.status === 'online') ??
+    const nearest =
+      state.servers.find(srv => srv.isNearest && srv.status === 'online') ??
       state.servers.find(srv => srv.status === 'online');
     const asnToMatch = targetAsn ?? (userASN?.number !== 'AS?' ? userASN?.number : null);
     const matchedByAsn = asnToMatch
@@ -359,6 +376,17 @@ export function App({
       }
     }
 
+    if (state.view === 'results') {
+      if (key.leftArrow || key.upArrow) {
+        setResultIndex(index => Math.max(0, index - 1));
+        return;
+      }
+      if (key.rightArrow || key.downArrow) {
+        setResultIndex(index => Math.min(Math.max(0, testResults.size - 1), index + 1));
+        return;
+      }
+    }
+
     if (key.escape) {
       if (running) {
         cancelTests();
@@ -375,29 +403,42 @@ export function App({
   });
 
   const { servers, selectedServers, focusedIndex, view, error, status } = state;
-  const isNarrow = terminalSize.columns < 80;
+  const compact = terminalSize.columns < 90 || terminalSize.rows < 40;
+  const pageSize = compact
+    ? Math.max(1, Math.min(7, terminalSize.rows - 6))
+    : Math.max(1, Math.min(5, Math.floor((terminalSize.rows - 21) / 3)));
 
   return (
     <Box
       flexDirection="column"
-      paddingX={isNarrow ? 0 : 1}
-      paddingY={1}
+      paddingX={compact ? 0 : 1}
+      paddingY={compact ? 0 : 1}
       width={terminalSize.columns}
     >
-      <TitleBar />
-      <StatusBar userLocation={userLocation} status={status} />
-      {error && <ErrorDisplay type="Error" message={error} />}
+      <TitleBar compact={compact} />
+      <StatusBar userLocation={userLocation} status={status} compact={compact} />
+      {error &&
+        (compact ? (
+          <Text color="#f38ba8" wrap="truncate-end">
+            ✗ {error}
+          </Text>
+        ) : (
+          <ErrorDisplay type="Error" message={error} />
+        ))}
 
       {view === 'selection' && (
         <ServerList
           servers={servers}
           selected={selectedServers}
           focusedIndex={focusedIndex}
-          onSelect={handleServerSelect}
+          compact={compact}
+          pageSize={pageSize}
         />
       )}
 
-      {view === 'testing' && currentTest && <ProgressView test={currentTest} />}
+      {view === 'testing' && currentTest && (
+        <ProgressView key={currentTest.testIndex} test={currentTest} compact={compact} />
+      )}
       {view === 'testing' && !currentTest && (
         <Box marginY={1}>
           <Text color="cyan">Preparing tests...</Text>
@@ -405,17 +446,18 @@ export function App({
       )}
 
       {view === 'results' && (
-        <ResultsTable results={testResults} width={terminalSize.columns - (isNarrow ? 0 : 2)} />
+        <ResultsTable results={testResults} compact={compact} index={resultIndex} />
       )}
 
       {view === 'add-server' && (
         <AddServerForm
+          compact={compact}
           onSubmit={handleAddServer}
           onCancel={() => setState(s => ({ ...s, view: 'selection' }))}
         />
       )}
 
-      <KeyboardShortcuts />
+      <KeyboardShortcuts view={view} compact={compact} hasMultipleResults={testResults.size > 1} />
     </Box>
   );
 }

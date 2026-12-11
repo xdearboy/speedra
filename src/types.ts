@@ -29,7 +29,7 @@ export interface CurrentTest {
 
   progress: number;
 
-  currentBandwidth: number;
+  currentBandwidth: number | null;
 
   elapsed: number;
 
