@@ -1,0 +1,162 @@
+use serde::Deserialize;
+use std::{error::Error, fmt};
+#[derive(Debug)]
+pub enum ParseError {
+    Json(serde_json::Error),
+    Invalid(&'static str),
+}
+impl fmt::Display for ParseError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(err) => write!(out, "Invalid iperf3 JSON fixture: {err}"),
+            Self::Invalid(field) => write!(out, "Invalid iperf3 JSON fixture: {field}"),
+        }
+    }
+}
+impl Error for ParseError {}
+impl From<serde_json::Error> for ParseError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+#[derive(Debug, PartialEq)]
+pub struct Stats {
+    pub mbps: f64,
+    pub bytes: u64,
+    pub seconds: f64,
+    pub rtt_ms: Option<f64>,
+    pub retransmits: Option<u64>,
+    pub intervals: Vec<f64>,
+}
+impl Stats {
+    pub fn rtt_text(&self) -> String {
+        self.rtt_ms
+            .map_or_else(|| "n/a".into(), |ms| format!("{ms:.2} ms"))
+    }
+    pub fn retransmits_text(&self) -> String {
+        self.retransmits
+            .map_or_else(|| "n/a".into(), |n| n.to_string())
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "OFFLINE FIXTURE (not a live measurement)\nThroughput: {:.2} Mbps\nRTT: {}\nBytes: {}\nDuration: {:.2} s\nRetransmits: {}\nIntervals: {}\n",
+            self.mbps,
+            self.rtt_text(),
+            self.bytes,
+            self.seconds,
+            self.retransmits_text(),
+            self.intervals.len()
+        )
+    }
+}
+#[derive(Deserialize)]
+struct Raw {
+    end: End,
+    intervals: Vec<Interval>,
+}
+#[derive(Deserialize)]
+struct End {
+    sum_sent: Sent,
+    #[serde(default)]
+    streams: Vec<Stream>,
+}
+#[derive(Deserialize)]
+struct Sent {
+    bits_per_second: f64,
+    bytes: u64,
+    seconds: f64,
+    retransmits: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Interval {
+    sum: IntervalSum,
+}
+#[derive(Deserialize)]
+struct IntervalSum {
+    bits_per_second: f64,
+}
+#[derive(Deserialize)]
+struct Stream {
+    sender: Option<Rtt>,
+    receiver: Option<Rtt>,
+}
+#[derive(Deserialize)]
+struct Rtt {
+    mean_rtt: Option<f64>,
+}
+fn rate(bps: f64) -> Result<f64, ParseError> {
+    if bps.is_finite() && bps >= 0.0 {
+        Ok(bps / 1_000_000.0)
+    } else {
+        Err(ParseError::Invalid(
+            "bits_per_second must be finite and nonnegative",
+        ))
+    }
+}
+pub fn parse(input: &[u8]) -> Result<Stats, ParseError> {
+    let raw: Raw = serde_json::from_slice(input)?;
+    let sent = raw.end.sum_sent;
+    if !sent.seconds.is_finite() || sent.seconds < 0.0 {
+        return Err(ParseError::Invalid(
+            "seconds must be finite and nonnegative",
+        ));
+    }
+    let rtt_ms = raw.end.streams.first().and_then(|stream| {
+        stream
+            .sender
+            .as_ref()
+            .and_then(|r| r.mean_rtt)
+            .or_else(|| stream.receiver.as_ref().and_then(|r| r.mean_rtt))
+            .filter(|us| us.is_finite() && *us > 0.0)
+            .map(|us| us / 1000.0)
+    });
+    let intervals = raw
+        .intervals
+        .into_iter()
+        .map(|row| rate(row.sum.bits_per_second))
+        .collect::<Result<_, _>>()?;
+    Ok(Stats {
+        mbps: rate(sent.bits_per_second)?,
+        bytes: sent.bytes,
+        seconds: sent.seconds,
+        rtt_ms,
+        retransmits: sent.retransmits,
+        intervals,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const FIXTURE: &[u8] = include_bytes!("../fixtures/offline.json");
+    #[test]
+    fn parses_fractional_summary_and_intervals() {
+        let s = parse(FIXTURE).unwrap();
+        assert!((s.mbps - 118.00000015).abs() < 1e-10);
+        assert_eq!(s.rtt_ms, Some(12.75));
+        assert_eq!(s.bytes, 73_750_000);
+        assert_eq!(s.seconds, 5.0);
+        assert_eq!(s.retransmits, Some(2));
+        assert_eq!(s.intervals.len(), 5);
+        assert!((s.intervals[0] - 105.0000005).abs() < 1e-10);
+    }
+    #[test]
+    fn zero_is_valid_and_missing_rtt_optional() {
+        let s=parse(br#"{"end":{"sum_sent":{"bits_per_second":0,"bytes":0,"seconds":0}},"intervals":[{"sum":{"bits_per_second":0}}]}"#).unwrap();
+        assert_eq!(s.mbps, 0.0);
+        assert_eq!(s.rtt_ms, None);
+        assert_eq!(s.retransmits, None);
+        assert_eq!(s.intervals, vec![0.0]);
+    }
+    #[test]
+    fn receiver_rtt_fallback() {
+        let s=parse(br#"{"end":{"sum_sent":{"bits_per_second":0,"bytes":0,"seconds":0},"streams":[{"sender":{},"receiver":{"mean_rtt":1234}}]},"intervals":[]}"#).unwrap();
+        assert_eq!(s.rtt_ms, Some(1.234));
+    }
+    #[test]
+    fn rejects_bad_missing_negative_and_malformed_interval() {
+        for invalid in [b"{".as_slice(),b"{}",br#"{"end":{"sum_sent":{"bits_per_second":-1,"bytes":0,"seconds":0}},"intervals":[]}"#,br#"{"end":{"sum_sent":{"bits_per_second":1,"bytes":0,"seconds":0}},"intervals":[{}, {"sum":{"bits_per_second":5}}]}"#,br#"{"end":{"sum_sent":{"bits_per_second":1,"bytes":0,"seconds":0}},"intervals":[{"sum":{"bits_per_second":-5}}]}"#] { assert!(parse(invalid).is_err()); }
+        let mut trailing = FIXTURE.to_vec();
+        trailing.extend_from_slice(b" true");
+        assert!(parse(&trailing).is_err());
+    }
+}
