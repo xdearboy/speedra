@@ -1,5 +1,6 @@
 use crate::{
-    parser::{Source, Stats},
+    menu::{Action, Menu},
+    parser::{self, Source, Stats},
     runner,
 };
 use crossterm::{
@@ -32,6 +33,7 @@ struct State {
     page: usize,
     source: Source,
     chart_max: f64,
+    from_menu: bool,
 }
 impl State {
     fn new(stats: Stats, source: Source) -> Self {
@@ -47,6 +49,7 @@ impl State {
             page: 0,
             source,
             chart_max,
+            from_menu: false,
         }
     }
     fn page_range(&self) -> std::ops::Range<usize> {
@@ -79,7 +82,7 @@ impl State {
         false
     }
 }
-fn quit_key(key: KeyEvent) -> bool {
+pub(crate) fn quit_key(key: KeyEvent) -> bool {
     key.kind == KeyEventKind::Press
         && (matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
@@ -283,7 +286,9 @@ fn draw(frame: &mut Frame<'_>, state: &State) {
         }
         ResultsLayout::Compact => frame.render_widget(summary, body),
     }
-    let hint = if compact {
+    let hint = if state.from_menu {
+        "Arrows: page | Esc: menu | q: quit"
+    } else if compact {
         "Arrows: page | q/Esc: quit | resize"
     } else {
         "Left/Right: page | q/Esc: quit"
@@ -310,34 +315,58 @@ impl Drop for TerminalGuard {
     }
 }
 type RealTerminal = Terminal<CrosstermBackend<Stdout>>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Navigation {
+    Back,
+    Quit,
+}
+
+fn result_key(state: &mut State, key: KeyEvent) -> Option<Navigation> {
+    if state.from_menu && key.kind == KeyEventKind::Press && key.code == KeyCode::Esc {
+        Some(Navigation::Back)
+    } else if state.key(key) {
+        Some(Navigation::Quit)
+    } else {
+        None
+    }
+}
+
 fn results(
     terminal: &mut RealTerminal,
     stats: Stats,
     source: Source,
-    cancel: Option<&AtomicBool>,
-) -> io::Result<()> {
+    signal: Option<&AtomicBool>,
+    from_menu: bool,
+) -> io::Result<Navigation> {
     let mut state = State::new(stats, source);
+    state.from_menu = from_menu;
     loop {
         terminal.draw(|frame| draw(frame, &state))?;
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            break;
+        if signal.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(Navigation::Quit);
         }
         if event::poll(Duration::from_millis(100))?
             && let Event::Key(key) = event::read()?
-            && state.key(key)
+            && let Some(navigation) = result_key(&mut state, key)
         {
-            break;
+            return Ok(navigation);
         }
     }
-    Ok(())
 }
 pub fn run(stats: Stats) -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    results(&mut terminal, stats, Source::Offline, None)
+    results(&mut terminal, stats, Source::Offline, None, false)?;
+    Ok(())
 }
 
-fn draw_running(frame: &mut Frame<'_>, port: u16, elapsed: Duration, stopping: bool) {
+fn draw_running(
+    frame: &mut Frame<'_>,
+    port: u16,
+    elapsed: Duration,
+    stopping: bool,
+    from_menu: bool,
+) {
     let lines = [
         Line::from("SPEEDRA / 2.0 LAB"),
         Line::from(format!("LOCAL LOOPBACK: 127.0.0.1:{port}")),
@@ -352,7 +381,11 @@ fn draw_running(frame: &mut Frame<'_>, port: u16, elapsed: Duration, stopping: b
             runner::RUN_TIMEOUT.as_secs()
         )),
         Line::from("No live rate available with classic iperf3 JSON."),
-        Line::from("q/Esc/Ctrl-C: cancel"),
+        Line::from(if from_menu {
+            "Esc: cancel/back | q/Ctrl-C: quit"
+        } else {
+            "q/Esc/Ctrl-C: cancel"
+        }),
     ];
     frame.render_widget(
         Paragraph::new(lines.to_vec()).block(Block::default().borders(Borders::ALL)),
@@ -360,43 +393,162 @@ fn draw_running(frame: &mut Frame<'_>, port: u16, elapsed: Duration, stopping: b
     );
 }
 
-pub fn run_loopback(port: u16, cancel: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
-    let _guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+enum WorkOutcome {
+    Complete(Stats),
+    Failed(runner::RunError),
+    Back,
+    Quit,
+}
+
+fn running_key(key: KeyEvent, from_menu: bool) -> Option<Navigation> {
+    if !quit_key(key) {
+        None
+    } else if from_menu && key.code == KeyCode::Esc {
+        Some(Navigation::Back)
+    } else {
+        Some(Navigation::Quit)
+    }
+}
+
+// Each test owns a fresh local cancellation flag. The external SIGINT flag
+// belongs to the whole UI session and must never be cleared for a new run.
+fn run_worker(
+    terminal: &mut RealTerminal,
+    port: u16,
+    signal: &AtomicBool,
+    from_menu: bool,
+) -> Result<WorkOutcome, Box<dyn std::error::Error>> {
+    if signal.load(Ordering::Acquire) {
+        return Ok(WorkOutcome::Quit);
+    }
     let started = Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     let worker = thread::spawn(move || runner::run_loopback(port, &worker_cancel));
+    let mut navigation = None;
     let wait = (|| -> io::Result<()> {
         while !worker.is_finished() {
+            if signal.load(Ordering::Acquire) {
+                navigation = Some(Navigation::Quit);
+                cancel.store(true, Ordering::Release);
+            }
             terminal.draw(|frame| {
                 draw_running(
                     frame,
                     port,
                     started.elapsed(),
                     cancel.load(Ordering::Acquire),
+                    from_menu,
                 )
             })?;
             if event::poll(Duration::from_millis(100))?
                 && let Event::Key(key) = event::read()?
-                && quit_key(key)
+                && let Some(next) = running_key(key, from_menu)
             {
+                if navigation != Some(Navigation::Quit) {
+                    navigation = Some(next);
+                }
                 cancel.store(true, Ordering::Release);
             }
         }
         Ok(())
     })();
-    // UI failure must cancel/reap the worker instead of leaving iperf3 running.
+    // Always join before displaying menu/results or permitting a repeat, even
+    // on event/draw errors. A cleanup failure is fatal, not an invitation to retry.
     if wait.is_err() {
         cancel.store(true, Ordering::Release);
     }
     let result = worker.join().map_err(|_| "Loopback worker panicked")?;
-    wait?;
-    let stats = result?;
-    if cancel.load(Ordering::Acquire) {
-        return Err(runner::RunError::Cancelled.into());
+    if matches!(&result, Err(runner::RunError::Cleanup(_))) {
+        return Err(result.unwrap_err().into());
     }
-    results(&mut terminal, stats, Source::Loopback(port), Some(&cancel))?;
-    Ok(())
+    wait?;
+    if signal.load(Ordering::Acquire) {
+        navigation = Some(Navigation::Quit);
+    }
+    Ok(finish_work(result, navigation))
+}
+
+// Cancellation wins over a concurrently completed measurement. Never display
+// stale rates when the user has left the running screen.
+fn finish_work(
+    result: Result<Stats, runner::RunError>,
+    navigation: Option<Navigation>,
+) -> WorkOutcome {
+    match navigation {
+        Some(Navigation::Back) => WorkOutcome::Back,
+        Some(Navigation::Quit) => WorkOutcome::Quit,
+        None => match result {
+            Ok(stats) => WorkOutcome::Complete(stats),
+            Err(err) => WorkOutcome::Failed(err),
+        },
+    }
+}
+
+pub fn run_loopback(port: u16, signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    match run_worker(&mut terminal, port, &signal, false)? {
+        WorkOutcome::Complete(stats) => {
+            results(
+                &mut terminal,
+                stats,
+                Source::Loopback(port),
+                Some(&signal),
+                false,
+            )?;
+            Ok(())
+        }
+        WorkOutcome::Failed(err) => Err(err.into()),
+        WorkOutcome::Back | WorkOutcome::Quit => Err(runner::RunError::Cancelled.into()),
+    }
+}
+
+pub fn interactive(signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let mut menu = Menu::default();
+    loop {
+        if signal.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        terminal.draw(|frame| menu.draw(frame))?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        match menu.key(key) {
+            Action::None => {}
+            Action::Quit => return Ok(()),
+            Action::Offline => {
+                let stats = parser::parse(include_bytes!("../fixtures/offline.json"))?;
+                if results(&mut terminal, stats, Source::Offline, Some(&signal), true)?
+                    == Navigation::Quit
+                {
+                    return Ok(());
+                }
+            }
+            Action::Loopback(port) => match run_worker(&mut terminal, port, &signal, true)? {
+                WorkOutcome::Complete(stats) => {
+                    if results(
+                        &mut terminal,
+                        stats,
+                        Source::Loopback(port),
+                        Some(&signal),
+                        true,
+                    )? == Navigation::Quit
+                    {
+                        return Ok(());
+                    }
+                }
+                WorkOutcome::Back => menu.notice("Cancelled; no result. Choose a mode to retry."),
+                WorkOutcome::Quit => return Ok(()),
+                WorkOutcome::Failed(err) => menu.notice(err.to_string()),
+            },
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -438,7 +590,7 @@ mod tests {
     #[test]
     fn running_and_live_results_have_distinct_truthful_provenance() {
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|frame| draw_running(frame, 5201, Duration::from_secs(1), false))
+        t.draw(|frame| draw_running(frame, 5201, Duration::from_secs(1), false, false))
             .unwrap();
         let content: String = t
             .backend()
@@ -600,5 +752,47 @@ mod tests {
         let first = screen(&t);
         assert!(first.contains("#1  105.00 Mbps"));
         assert!(!first.contains("#5  125.00 Mbps"));
+    }
+    #[test]
+    fn menu_result_back_and_running_cancel_are_distinct_from_quit() {
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut s = state();
+        assert_eq!(result_key(&mut s, esc), Some(Navigation::Quit));
+        s.from_menu = true;
+        assert_eq!(result_key(&mut s, esc), Some(Navigation::Back));
+        assert_eq!(result_key(&mut s, q), Some(Navigation::Quit));
+        assert_eq!(result_key(&mut s, ctrl_c), Some(Navigation::Quit));
+        assert_eq!(running_key(esc, true), Some(Navigation::Back));
+        assert_eq!(running_key(esc, false), Some(Navigation::Quit));
+        assert_eq!(running_key(ctrl_c, true), Some(Navigation::Quit));
+        assert_eq!(
+            running_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true),
+            None
+        );
+    }
+    #[test]
+    fn completed_measurement_is_discarded_on_back_or_quit() {
+        assert!(matches!(
+            finish_work(Ok(state().stats), Some(Navigation::Back)),
+            WorkOutcome::Back
+        ));
+        assert!(matches!(
+            finish_work(Ok(state().stats), Some(Navigation::Quit)),
+            WorkOutcome::Quit
+        ));
+        assert!(matches!(
+            finish_work(Err(runner::RunError::Timeout), None),
+            WorkOutcome::Failed(runner::RunError::Timeout)
+        ));
+        assert!(matches!(
+            finish_work(Ok(state().stats), None),
+            WorkOutcome::Complete(_)
+        ));
+        assert!(matches!(
+            finish_work(Err(runner::RunError::Cancelled), Some(Navigation::Back)),
+            WorkOutcome::Back
+        ));
     }
 }

@@ -1,0 +1,261 @@
+//! Interactive start reducer. Selecting or editing never launches a process.
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout},
+    style::{Color, Modifier, Style},
+    text::Line,
+    widgets::{Paragraph, Wrap},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Choice {
+    Offline,
+    Loopback,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    None,
+    Offline,
+    Loopback(u16),
+    Quit,
+}
+
+pub fn parse_port(text: &str) -> Option<u16> {
+    (!text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse::<u16>().ok())
+        .flatten()
+        .filter(|port| *port != 0)
+}
+
+pub struct Menu {
+    choice: Choice,
+    port: String,
+    invalid_edit: bool,
+    notice: String,
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            choice: Choice::Offline,
+            port: "5201".into(),
+            invalid_edit: false,
+            notice: String::new(),
+        }
+    }
+}
+
+impl Menu {
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.notice = text.into();
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Action {
+        if key.kind != KeyEventKind::Press {
+            return Action::None;
+        }
+        if crate::ui::quit_key(key) {
+            return Action::Quit;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                self.choice = match self.choice {
+                    Choice::Offline => Choice::Loopback,
+                    Choice::Loopback => Choice::Offline,
+                };
+                self.notice.clear();
+            }
+            KeyCode::Enter => match self.choice {
+                Choice::Offline => {
+                    self.notice.clear();
+                    return Action::Offline;
+                }
+                Choice::Loopback => {
+                    if !self.invalid_edit
+                        && let Some(port) = parse_port(&self.port)
+                    {
+                        self.notice.clear();
+                        return Action::Loopback(port);
+                    }
+                    self.notice("Port must be ASCII digits 1-65535; edit it before starting.");
+                }
+            },
+            KeyCode::Backspace if self.choice == Choice::Loopback => {
+                self.port.pop();
+                self.invalid_edit = false;
+                self.notice.clear();
+            }
+            KeyCode::Char('u')
+                if self.choice == Choice::Loopback
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.port.clear();
+                self.invalid_edit = false;
+                self.notice.clear();
+            }
+            KeyCode::Char(c)
+                if self.choice == Choice::Loopback
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if c.is_ascii_digit() && self.port.len() < 5 {
+                    self.port.push(c);
+                    self.invalid_edit = false;
+                    self.notice.clear();
+                } else {
+                    self.invalid_edit = true;
+                    self.notice("Only 1-5 ASCII digits; edit the port before Enter.");
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        if area.is_empty() {
+            return;
+        }
+        let [title, subtitle, choices, port, safety, message, help] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(2),
+        ])
+        .areas(area);
+        let highlight = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        frame.render_widget(Paragraph::new("SPEEDRA / 2.0 LAB").style(highlight), title);
+        frame.render_widget(Paragraph::new("Choose a mode. Enter starts."), subtitle);
+        let options: Vec<_> = [
+            (Choice::Offline, "Offline demo (recorded fixture)"),
+            (Choice::Loopback, "Own loopback (127.0.0.1)"),
+        ]
+        .into_iter()
+        .map(|(choice, label)| {
+            if self.choice == choice {
+                Line::styled(format!("> {label}"), highlight)
+            } else {
+                Line::from(format!("  {label}"))
+            }
+        })
+        .collect();
+        frame.render_widget(Paragraph::new(options), choices);
+        let port_style = if self.choice == Choice::Loopback {
+            highlight
+        } else {
+            muted
+        };
+        let shown = if self.port.is_empty() {
+            "_"
+        } else {
+            &self.port
+        };
+        frame.render_widget(
+            Paragraph::new(format!("Port: [{shown}] (local only)")).style(port_style),
+            port,
+        );
+        frame.render_widget(Paragraph::new("No network traffic until Enter."), safety);
+        if !self.notice.is_empty() {
+            frame.render_widget(
+                Paragraph::new(self.notice.as_str())
+                    .wrap(Wrap { trim: true })
+                    .style(Style::default().fg(Color::Yellow)),
+                message,
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("Up/Down/Tab: select | Enter: start"),
+                Line::from("Backspace/Ctrl-U: port | q/Esc: quit"),
+            ])
+            .style(muted),
+            help,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+    #[test]
+    fn only_enter_starts_selected_mode_and_ports_are_strict() {
+        let mut menu = Menu::default();
+        assert_eq!(menu.key(key(KeyCode::Down)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Up)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Offline);
+        assert_eq!(menu.key(key(KeyCode::Tab)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(5201));
+        assert_eq!(
+            menu.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            Action::None
+        );
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        for c in "65536".chars() {
+            assert_eq!(menu.key(key(KeyCode::Char(c))), Action::None);
+        }
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        menu.key(key(KeyCode::Backspace));
+        menu.key(key(KeyCode::Char('5')));
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(65535));
+        menu.key(key(KeyCode::Char('9')));
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        for bad in [
+            "0",
+            "65536",
+            "-1",
+            "+1",
+            " localhost",
+            "１２３",
+            "1.2",
+            "",
+            "000001",
+        ] {
+            assert_eq!(parse_port(bad), None);
+        }
+        assert_eq!(parse_port("1"), Some(1));
+        assert_eq!(parse_port("65535"), Some(65535));
+        assert_eq!(menu.key(key(KeyCode::Esc)), Action::Quit);
+    }
+    #[test]
+    fn menu_render_preserves_provenance_and_focus_across_terminal_sizes() {
+        let mut menu = Menu::default();
+        for (width, height) in [(80, 24), (120, 40), (40, 12), (8, 3)] {
+            let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+            t.draw(|f| menu.draw(f)).unwrap();
+            if width >= 40 {
+                let b = t.backend().buffer();
+                let text: String = b.content().iter().map(|c| c.symbol()).collect();
+                assert!(text.contains("> Offline demo"));
+                assert!(text.contains("Own loopback (127.0.0.1)"));
+                assert!(text.contains("No network traffic until Enter."));
+            }
+        }
+        menu.key(key(KeyCode::Tab));
+        menu.notice("Cancelled; no result");
+        let mut t = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        t.draw(|f| menu.draw(f)).unwrap();
+        let text: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("> Own loopback"));
+        assert!(text.contains("Cancelled; no result"));
+    }
+}

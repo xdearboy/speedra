@@ -104,6 +104,58 @@ def terminal(port, cancel):
             os.waitpid(pid, 0)
         os.close(fd)
 
+def await_menu_screen(fd, condition, description, timeout=12):
+    out = b""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.1)[0]:
+            out += drain(fd)
+        if condition(out):
+            return out
+    raise AssertionError(f"{description} not rendered: {out[-1200:]!r}")
+
+
+def menu_repeat(closed_port, first_port, second_port):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        os.execv(binary, [binary, "--interactive"])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    os.set_blocking(fd, False)
+    status = None
+    try:
+        await_menu_screen(fd, lambda b: b"Choose" in b and b"mode" in b, "menu")
+        os.write(fd, b"\x1b[B\x15" + str(closed_port).encode() + b"\r")
+        failed = await_menu_screen(fd, lambda b: b"JSON" in b and b"error:" in b, "failed run notice")
+        assert b"Throughput" not in failed
+        # A failed run must return to the menu, not terminate the session.
+        os.write(fd, b"\x15" + str(first_port).encode() + b"\r")
+        waiting = await_menu_screen(fd, lambda b: b"Running" in b and b"iperf3" in b, "first local run")
+        assert b"Throughput" not in waiting
+        time.sleep(0.3)
+        os.write(fd, b"\x1b")
+        cancelled = await_menu_screen(fd, lambda b: b"Cancelled" in b and b"result" in b, "cancelled menu")
+        assert b"Throughput" not in cancelled
+        # Returning to the menu implies the worker has been joined; repeat
+        # against a fresh owned one-off server, never the cancelled result.
+        os.write(fd, b"\x15" + str(second_port).encode() + b"\r")
+        completed = await_menu_screen(fd, lambda b: b"Throughput" in b and b"chart" in b, "second live result")
+        assert b"OFFLINE FIXTURE" not in completed
+        os.write(fd, b"\x1b")
+        await_menu_screen(fd, lambda b: b"Choose" in b and b"mode" in b, "results back to menu")
+        os.write(fd, b"q")
+        await_menu_screen(fd, lambda b: b"\x1b[?1049l" in b, "terminal restoration")
+        _, status = os.waitpid(pid, 0)
+        assert status == 0
+    finally:
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+        os.close(fd)
+
 
 with server() as port:
     result = subprocess.run(command(port, True), capture_output=True, timeout=12)
@@ -133,4 +185,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
     result = subprocess.run(command(closed.getsockname()[1], True), capture_output=True, timeout=12)
     assert result.returncode != 0 and b"JSON error:" in result.stderr, result.stderr
     assert b"Throughput:" not in result.stdout
-print("Real local-only iperf3 CLI, TUI, cancellation and error smoke passed.")
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
+    closed.bind(("127.0.0.1", 0))
+    with server() as first, server() as second:
+        menu_repeat(closed.getsockname()[1], first, second)
+print("Real local-only iperf3 CLI, TUI, cancellation, error and menu repeat smoke passed.")

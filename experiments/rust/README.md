@@ -24,14 +24,30 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked --release
+./target/release/speedra-rust                 # interactive start menu
+./target/release/speedra-rust --interactive
 ./target/release/speedra-rust --fixture fixtures/offline.json
 ./target/release/speedra-rust --fixture fixtures/offline.json --plain
 python3 smoke.py
+python3 menu_smoke.py
 ```
 
+The default or explicit `--interactive` entry opens a TTY-only selection
+menu. Choose Offline demo (bundled recorded fixture, no process or network)
+or Own loopback (literal IPv4 127.0.0.1 only); nothing starts until Enter.
+Up/Down/Tab switches the selection, and on loopback the port field accepts
+only ASCII digits 1–65535 (Backspace deletes, Ctrl-U clears). Enter validates
+and starts the selected test. Esc from results returns to the menu; Esc from
+an active loopback test cancels and waits for cleanup before returning to the
+menu. q or Ctrl-C quits the interactive session, cancelling and reaping any
+active worker. Each repeat gets a fresh cancellation flag; cancelled and failed
+runs have no stale result. Timeout or ordinary loopback failure returns to the
+menu with an error; a cleanup failure aborts the session.
+
 The TUI shows total bandwidth, optional RTT, bytes, duration, optional
-retransmits and the original interval order. Use arrows to page and `q`,
-`Esc` or Ctrl-C to exit. Results includes a Ratatui chart of the **current
+retransmits and the original interval order. Use arrows to page. In the
+standalone fixture/loopback views, q/Esc/Ctrl-C exits; in interactive mode,
+Esc goes back to the menu. Results includes a Ratatui chart of the **current
 page's actual recorded intervals** (up to four), with original interval numbers
 on X and a fixed zero-to-recording-maximum Mbps scale on Y (0–1 Mbps for
 all-zero data, without changing samples). A single interval is a point; zero
@@ -87,7 +103,7 @@ To exercise real local CLI and TUI completion/cancellation with own one-off
 servers (Python 3 on Linux/macOS, iperf3 installed):
 
 ```sh
-python3 loopback_smoke.py
+python3 loopback_smoke.py      # includes menu cancel and repeat
 ```
 
 ## Validation and limitations
@@ -98,6 +114,8 @@ UTF-8 even in unknown fields. The
 Ratatui TestBackend exercises original interval numbering, pagination, chart
 bounds for zero/equal/empty/tiny/large values, resize and compact layout;
 PTY smoke exercises actual routing, resize, exit and alternate-screen restoration.
+Menu reducer and TTY smoke exercise explicit Enter, malformed port validation,
+offline repeat and navigation without launching even a sentinel iperf3 process.
 Runner tests use direct fake subprocesses to check both output pipes, overflow,
 missing executable, timeout, cancellation, reaping and nonzero exit handling.
 

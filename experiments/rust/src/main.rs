@@ -1,3 +1,4 @@
+mod menu;
 mod parser;
 mod runner;
 mod ui;
@@ -15,9 +16,10 @@ use std::{
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--plain]\n       speedra-rust --help | --version\nOffline by default; --loopback explicitly runs a short local-only iperf3 test.";
+const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--plain]\n       speedra-rust --help | --version\nInteractive selection needs a TTY. No network traffic until explicit start.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
+    Interactive,
     Help,
     Version,
     Fixture { path: OsString, plain: bool },
@@ -25,6 +27,8 @@ enum Mode {
 }
 fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
     match args {
+        [] => Ok(Mode::Interactive),
+        [flag] if flag == "--interactive" => Ok(Mode::Interactive),
         [flag] if flag == "--help" => Ok(Mode::Help),
         [flag] if flag == "--version" => Ok(Mode::Version),
         [flag, path] if flag == "--fixture" => Ok(Mode::Fixture {
@@ -48,9 +52,21 @@ fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
 }
 fn parse_port(port: &OsString) -> Result<u16, &'static str> {
     port.to_str()
-        .and_then(|s| s.parse().ok())
-        .filter(|p| *p != 0)
-        .ok_or("Loopback port must be an integer from 1 to 65535")
+        .and_then(menu::parse_port)
+        .ok_or("Loopback port must be ASCII digits 1-65535")
+}
+fn require_tty() -> Result<(), &'static str> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        Err("Interactive view needs a TTY. Use --fixture FILE --plain or --loopback PORT --plain.")
+    } else {
+        Ok(())
+    }
+}
+fn signal_flag() -> Result<Arc<AtomicBool>, ctrlc::Error> {
+    let signal = Arc::new(AtomicBool::new(false));
+    let handler = Arc::clone(&signal);
+    ctrlc::set_handler(move || handler.store(true, Ordering::Release))?;
+    Ok(signal)
 }
 fn load_fixture(path: &Path) -> Result<parser::Stats, Box<dyn std::error::Error>> {
     if !fs::metadata(path)?.is_file() {
@@ -80,6 +96,10 @@ fn write_output(mut output: impl Write, text: &str) -> io::Result<()> {
 
 fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     match parse_cli(args)? {
+        Mode::Interactive => {
+            require_tty()?;
+            ui::interactive(signal_flag()?)?;
+        }
         Mode::Help => write_output(io::stdout().lock(), &format!("{USAGE}\n"))?,
         Mode::Version => write_output(io::stdout().lock(), &format!("{VERSION}\n"))?,
         Mode::Fixture { path, plain } => {
@@ -87,23 +107,15 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             if plain {
                 write_output(io::stdout().lock(), &stats.summary(parser::Source::Offline))?;
             } else {
-                if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-                    return Err(
-                        "Interactive view needs a TTY. Use --plain for redirected output.".into(),
-                    );
-                }
+                require_tty()?;
                 ui::run(stats)?;
             }
         }
         Mode::Loopback { port, plain } => {
-            if !plain && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
-                return Err(
-                    "Interactive view needs a TTY. Use --plain for redirected output.".into(),
-                );
+            if !plain {
+                require_tty()?;
             }
-            let cancel = Arc::new(AtomicBool::new(false));
-            let handler = Arc::clone(&cancel);
-            ctrlc::set_handler(move || handler.store(true, Ordering::Release))?;
+            let cancel = signal_flag()?;
             if plain {
                 let _ = writeln!(
                     io::stderr(),
@@ -158,6 +170,9 @@ mod tests {
     #[test]
     fn commands_are_strict() {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(parse_cli(&args(&[])), Ok(Mode::Interactive));
+        assert_eq!(parse_cli(&args(&["--interactive"])), Ok(Mode::Interactive));
+        assert!(parse_cli(&args(&["--interactive", "--plain"])).is_err());
         assert_eq!(parse_cli(&args(&["--help"])), Ok(Mode::Help));
         assert_eq!(parse_cli(&args(&["--version"])), Ok(Mode::Version));
         assert_eq!(
