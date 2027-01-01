@@ -26,16 +26,14 @@ interface IpApiResponse {
 }
 
 export async function lookupIP(ip: string): Promise<Location | null> {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
 
+  try {
     const response = await fetch(
       `http://ip-api.com/json/${ip}?fields=status,lat,lon,city,country,countryCode,isp,org,as`,
       { signal: controller.signal }
     );
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) return null;
 
@@ -53,19 +51,19 @@ export async function lookupIP(ip: string): Promise<Location | null> {
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export async function getUserPublicIP(): Promise<string | null> {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
 
+  try {
     const response = await fetch('https://api.ipify.org', {
       signal: controller.signal,
     });
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) return null;
 
@@ -73,20 +71,20 @@ export async function getUserPublicIP(): Promise<string | null> {
     return ip.length > 0 ? ip : null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export async function getUserLocation(): Promise<Location | null> {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
 
+  try {
     const response = await fetch(
       'http://ip-api.com/json/?fields=status,lat,lon,city,country,countryCode',
       { signal: controller.signal }
     );
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) return null;
 
@@ -104,19 +102,19 @@ export async function getUserLocation(): Promise<Location | null> {
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export async function getUserASN(): Promise<ASNInfo | null> {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
 
+  try {
     const response = await fetch('http://ip-api.com/json/?fields=status,as,org,isp', {
       signal: controller.signal,
     });
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) return null;
 
@@ -134,5 +132,7 @@ export async function getUserASN(): Promise<ASNInfo | null> {
     return { number: 'AS?', organization };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
