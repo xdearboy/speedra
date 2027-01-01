@@ -20,6 +20,7 @@ pub enum Action {
     None,
     Offline,
     Loopback(u16, Direction),
+    Both(u16),
     Quit,
 }
 
@@ -33,6 +34,7 @@ pub fn parse_port(text: &str) -> Option<u16> {
 pub struct Menu {
     choice: Choice,
     direction: Direction,
+    both: bool,
     port: String,
     invalid_edit: bool,
     notice: String,
@@ -43,6 +45,7 @@ impl Default for Menu {
         Self {
             choice: Choice::Offline,
             direction: Direction::Upload,
+            both: false,
             port: "5201".into(),
             invalid_edit: false,
             notice: String::new(),
@@ -93,9 +96,23 @@ impl Menu {
                 self.notice.clear();
             }
             KeyCode::Left | KeyCode::Right if self.choice == Choice::Loopback => {
-                self.direction = match self.direction {
-                    Direction::Upload => Direction::Download,
-                    Direction::Download => Direction::Upload,
+                let index = if self.both {
+                    2
+                } else if self.direction == Direction::Download {
+                    1
+                } else {
+                    0
+                };
+                let next = if key.code == KeyCode::Right {
+                    (index + 1) % 3
+                } else {
+                    (index + 2) % 3
+                };
+                self.both = next == 2;
+                self.direction = if next == 1 {
+                    Direction::Download
+                } else {
+                    Direction::Upload
                 };
                 self.notice.clear();
             }
@@ -109,7 +126,11 @@ impl Menu {
                         && let Some(port) = parse_port(&self.port)
                     {
                         self.notice.clear();
-                        return Action::Loopback(port, self.direction);
+                        return if self.both {
+                            Action::Both(port)
+                        } else {
+                            Action::Loopback(port, self.direction)
+                        };
                     }
                     self.notice("Port must be ASCII digits 1-65535; edit it before starting.");
                 }
@@ -209,18 +230,27 @@ impl Menu {
             port,
         );
         frame.render_widget(
-            Paragraph::new(format!(
-                "Direction: {} ({})",
-                self.direction.label(),
-                self.direction.flow()
-            ))
+            Paragraph::new(if self.both {
+                "Both: Download then Upload".to_owned()
+            } else {
+                format!(
+                    "Direction: {} ({})",
+                    self.direction.label(),
+                    self.direction.flow()
+                )
+            })
             .style(port_style),
             direction,
         );
         frame.render_widget(Paragraph::new("No network traffic until Enter."), safety);
-        if !self.notice.is_empty() {
+        let notice = if self.notice.is_empty() && self.choice == Choice::Loopback && self.both {
+            "Both needs your own persistent server."
+        } else {
+            &self.notice
+        };
+        if !notice.is_empty() {
             frame.render_widget(
-                Paragraph::new(self.notice.as_str())
+                Paragraph::new(notice)
                     .wrap(Wrap { trim: true })
                     .style(Style::default().fg(Color::Yellow)),
                 message,
@@ -301,6 +331,13 @@ mod tests {
             Action::Loopback(5201, Direction::Download)
         );
         assert_eq!(menu.key(key(KeyCode::Left)), Action::None);
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5201, Direction::Upload)
+        );
+        menu.key(key(KeyCode::Left));
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Both(5201));
+        menu.key(key(KeyCode::Right));
         assert_eq!(
             menu.key(key(KeyCode::Enter)),
             Action::Loopback(5201, Direction::Upload)

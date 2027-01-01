@@ -23,12 +23,12 @@ assert shutil.which("iperf3"), "Install iperf3 first (local smoke only)"
 
 
 @contextlib.contextmanager
-def server():
+def server(oneoff=True):
     # Allocate an ephemeral local port; do not probe the one-off iperf server.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    proc = subprocess.Popen(["iperf3", "-s", "-1", "-B", "127.0.0.1", "-p", str(port)],
+    proc = subprocess.Popen(["iperf3", "-s"] + (["-1"] if oneoff else []) + ["-B", "127.0.0.1", "-p", str(port)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         time.sleep(0.25)
@@ -204,3 +204,59 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
     with server() as first, server() as second:
         menu_repeat(closed.getsockname()[1], first, second)
 print("Real local-only iperf3 CLI, TUI, cancellation, error and menu repeat smoke passed.")
+
+
+# Only this explicitly selected dual case uses an owned, persistent server.
+with server(oneoff=False) as port:
+    result = subprocess.run([binary, "--loopback", str(port), "--both", "--plain"],
+                            capture_output=True, timeout=22)
+    assert result.returncode == 0 and b"Status: Complete" in result.stdout, (result.stderr, result.stdout)
+    assert b"Download: Complete" in result.stdout and b"Upload: Complete" in result.stdout
+    print("owned persistent IPv4 loopback dual plain PASS")
+# A one-off server accepts the first leg only; the verified result is retained.
+with server() as port:
+    result = subprocess.run([binary, "--loopback", str(port), "--both", "--plain"],
+                            capture_output=True, timeout=22)
+    assert result.returncode != 0 and b"Status: Partial" in result.stdout, (result.stderr, result.stdout)
+    assert b"Download: Complete" in result.stdout and b"Upload: Incomplete" in result.stdout
+    print("owned one-off IPv4 loopback partial PASS")
+
+def dual_terminal(port, menu=False):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        argv = [binary, "--interactive"] if menu else [binary, "--loopback", str(port), "--both"]
+        os.execv(binary, argv)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    os.set_blocking(fd, False)
+    out, status = b"", None
+    try:
+        if menu:
+            await_menu_screen(fd, lambda b: b"Choose" in b and b"mode" in b, "dual menu")
+            os.write(fd, b"\x1b[B\x1b[C\x1b[C\x15" + str(port).encode() + b"\r")
+        out = await_menu_screen(fd, lambda b: b"Status:" in b and b"Complete" in b and b"Mbps (sender)" in b,
+                                "dual result", timeout=22)
+        assert b"BOTH" in out and b"DOWNLOAD" in out, out[-1200:]
+        assert b"UPLOAD" in out or b"Upload" in out, out[-1200:]
+        assert b"Download:" in out and b"Upload:" in out, out[-1200:]
+        os.write(fd, b"\x1b[Cq")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                out += drain(fd)
+            waited, result = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                status = result
+                out += drain(fd)
+                break
+        assert status == 0 and b"\x1b[?1049l" in out, repr(out[-1500:])
+    finally:
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)
+
+for from_menu in [False, True]:
+    with server(oneoff=False) as port:
+        dual_terminal(port, menu=from_menu)
+print("owned persistent IPv4 loopback dual direct/menu PTY PASS")

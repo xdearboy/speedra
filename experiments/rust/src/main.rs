@@ -18,7 +18,7 @@ use std::{
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download] [--plain]\n       speedra-rust --help | --version\nInteractive selection needs a TTY. No network traffic until explicit start.";
+const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain]\n       speedra-rust --help | --version\nInteractive selection needs a TTY. No network traffic until explicit start.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Interactive,
@@ -26,6 +26,10 @@ enum Mode {
     Version,
     Fixture {
         path: OsString,
+        plain: bool,
+    },
+    Both {
+        port: u16,
         plain: bool,
     },
     Loopback {
@@ -49,6 +53,14 @@ fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
             plain: true,
         }),
         [flag, port, options @ ..] if flag == "--loopback" => {
+            if matches!(options, [both] if both == "--both")
+                || matches!(options, [both, plain] if both == "--both" && plain == "--plain")
+            {
+                return Ok(Mode::Both {
+                    port: parse_port(port)?,
+                    plain: options.len() == 2,
+                });
+            }
             let (direction, plain) = match options {
                 [] => (Direction::Upload, false),
                 [flag] if flag == "--plain" => (Direction::Upload, true),
@@ -130,6 +142,21 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 require_tty()?;
                 ui::run(stats)?;
+            }
+        }
+        Mode::Both { port, plain } => {
+            if !plain {
+                require_tty()?;
+            }
+            let signal = signal_flag()?;
+            if plain {
+                let result = runner::run_both(port, &signal);
+                write_output(io::stdout().lock(), &result.summary(port))?;
+                if !result.complete() {
+                    return Err("Dual loopback incomplete; see per-direction results".into());
+                }
+            } else {
+                ui::run_both(port, signal)?;
             }
         }
         Mode::Loopback {
@@ -226,6 +253,14 @@ mod tests {
                 direction: Direction::Download
             })
         );
+        assert_eq!(
+            parse_cli(&args(&["--loopback", "5201", "--both", "--plain"])),
+            Ok(Mode::Both {
+                port: 5201,
+                plain: true
+            })
+        );
+        assert!(parse_cli(&args(&["--loopback", "5201", "--both", "--upload"])).is_err());
         assert!(parse_cli(&args(&["--loopback", "5201", "--download", "--upload"])).is_err());
         assert!(parse_cli(&args(&["--fixture", "local.json", "--download"])).is_err());
         assert!(parse_cli(&args(&["--loopback", "0"])).is_err());

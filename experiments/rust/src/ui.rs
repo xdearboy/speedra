@@ -413,19 +413,26 @@ pub fn run(stats: Stats) -> io::Result<()> {
 
 fn draw_running(
     frame: &mut Frame<'_>,
-    target: (u16, Direction),
+    target: (u16, Direction, bool),
     elapsed: Duration,
     stopping: bool,
     from_menu: bool,
     mode: StreamMode,
     samples: &[Sample],
 ) {
-    let (port, direction) = target;
+    let (port, direction, dual) = target;
     let highlight = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
     let compact = frame.area().width < 64;
-    let mut lines = vec![Line::from("SPEEDRA / 2.0 LAB")];
+    let mut lines = vec![Line::from(if dual {
+        match direction {
+            Direction::Download => "SPEEDRA / BOTH 1/2: DOWNLOAD",
+            Direction::Upload => "SPEEDRA / BOTH 2/2: UPLOAD",
+        }
+    } else {
+        "SPEEDRA / 2.0 LAB"
+    })];
     if compact {
         lines.extend([
             Line::from(format!("LOCAL LOOPBACK: 127.0.0.1:{port}")),
@@ -558,6 +565,7 @@ fn run_worker(
     direction: Direction,
     signal: &AtomicBool,
     from_menu: bool,
+    dual: bool,
 ) -> Result<WorkOutcome, Box<dyn std::error::Error>> {
     if signal.load(Ordering::Acquire) {
         return Ok(WorkOutcome::Quit);
@@ -582,7 +590,7 @@ fn run_worker(
             terminal.draw(|frame| {
                 draw_running(
                     frame,
-                    (port, direction),
+                    (port, direction, dual),
                     started.elapsed(),
                     cancel.load(Ordering::Acquire),
                     from_menu,
@@ -641,7 +649,7 @@ pub fn run_loopback(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    match run_worker(&mut terminal, port, direction, &signal, false)? {
+    match run_worker(&mut terminal, port, direction, &signal, false, false)? {
         WorkOutcome::Complete(stats) => {
             results(
                 &mut terminal,
@@ -654,6 +662,225 @@ pub fn run_loopback(
         }
         WorkOutcome::Failed(err) => Err(err.into()),
         WorkOutcome::Back | WorkOutcome::Quit => Err(runner::RunError::Cancelled.into()),
+    }
+}
+
+type DualUiResult = runner::DualResult<Box<dyn std::error::Error>>;
+
+fn dual_workers(
+    terminal: &mut RealTerminal,
+    port: u16,
+    signal: &AtomicBool,
+    from_menu: bool,
+) -> (DualUiResult, Option<Navigation>, bool) {
+    let mut navigation = None;
+    let mut fatal = false;
+    let result = runner::run_both_with(|direction| {
+        // Check the external signal and any queued cancellation before the
+        // next leg. Each earlier worker has already been joined.
+        if signal.load(Ordering::Acquire) {
+            navigation = Some(Navigation::Quit);
+            return Err(runner::RunError::Cancelled.into());
+        }
+        if direction == Direction::Upload {
+            let pending = (|| -> io::Result<Option<Navigation>> {
+                // Drain queued resize/key events; do not start a second
+                // leg behind a pending cancel key or an unbounded event flood.
+                for _ in 0..32 {
+                    if !event::poll(Duration::ZERO)? {
+                        return Ok(None);
+                    }
+                    if let Event::Key(key) = event::read()?
+                        && let Some(next) = running_key(key, from_menu)
+                    {
+                        return Ok(Some(next));
+                    }
+                }
+                Ok(Some(if from_menu {
+                    Navigation::Back
+                } else {
+                    Navigation::Quit
+                }))
+            })();
+            match pending {
+                Ok(Some(next)) => {
+                    navigation = Some(next);
+                    return Err(runner::RunError::Cancelled.into());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    fatal = true;
+                    return Err(err.into());
+                }
+            }
+        }
+        match run_worker(terminal, port, direction, signal, from_menu, true) {
+            Ok(WorkOutcome::Complete(stats)) => Ok(stats),
+            Ok(WorkOutcome::Failed(err)) => Err(err.into()),
+            Ok(WorkOutcome::Back) => {
+                navigation = Some(Navigation::Back);
+                Err(runner::RunError::Cancelled.into())
+            }
+            Ok(WorkOutcome::Quit) => {
+                navigation = Some(Navigation::Quit);
+                Err(runner::RunError::Cancelled.into())
+            }
+            Err(err) => {
+                fatal = true;
+                Err(err)
+            }
+        }
+    });
+    (result, navigation, fatal)
+}
+
+fn draw_dual<E: std::fmt::Display>(
+    frame: &mut Frame<'_>,
+    port: u16,
+    result: &runner::DualResult<E>,
+    selected: Direction,
+) {
+    let area = frame.area();
+    if area.is_empty() {
+        return;
+    }
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let status = if result.complete() {
+        "Complete"
+    } else if result.download.is_some() {
+        "Partial / incomplete"
+    } else {
+        "Failed / incomplete"
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("DUAL LOOPBACK 127.0.0.1:{port}")),
+            Line::from("Not internet speed | sender results"),
+            Line::from(format!("Status: {status}")),
+        ]),
+        header,
+    );
+    let mut lines = Vec::new();
+    for (direction, stats) in [
+        (Direction::Download, &result.download),
+        (Direction::Upload, &result.upload),
+    ] {
+        let label = if direction == selected { ">" } else { " " };
+        if let Some(stats) = stats {
+            lines.push(Line::from(format!(
+                "{label} {}: {} Mbps (sender)",
+                direction.label(),
+                metric(stats.mbps)
+            )));
+            lines.push(Line::from(format!(
+                "  RTT {} | {} s",
+                stats.rtt_text(),
+                metric(stats.seconds)
+            )));
+        } else if let Some((failed, err)) = &result.failure
+            && *failed == direction
+        {
+            lines.push(Line::from(format!(
+                "{label} {}: incomplete",
+                direction.label()
+            )));
+            lines.push(Line::from(format!("  {err}")));
+        } else {
+            lines.push(Line::from(format!(
+                "{label} {}: not started",
+                direction.label()
+            )));
+        }
+    }
+    let chosen = match selected {
+        Direction::Download => &result.download,
+        Direction::Upload => &result.upload,
+    };
+    if area.width >= 76 && area.height >= 18 {
+        let [summary, chart] =
+            Layout::horizontal([Constraint::Length(44), Constraint::Min(0)]).areas(body);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), summary);
+        if let Some(stats) = chosen {
+            let max = stats.intervals.iter().copied().fold(0.0_f64, f64::max);
+            let max = if max > 0.0 { max } else { 1.0 };
+            draw_plot(
+                frame,
+                chart,
+                &format!(" {} client intervals | Mbps ", selected.label()),
+                max,
+                plot_samples(
+                    stats
+                        .interval_indices
+                        .iter()
+                        .copied()
+                        .zip(stats.intervals.iter().copied())
+                        .take(PER_PAGE),
+                    max,
+                ),
+            );
+        } else {
+            frame.render_widget(Paragraph::new("No completed intervals"), chart);
+        }
+    } else {
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+    }
+    frame.render_widget(
+        Paragraph::new("Arrows: chart | Esc: back | q: quit"),
+        footer,
+    );
+}
+fn dual_results(
+    terminal: &mut RealTerminal,
+    port: u16,
+    result: &DualUiResult,
+    signal: &AtomicBool,
+    from_menu: bool,
+) -> io::Result<Navigation> {
+    let mut selected = Direction::Download;
+    loop {
+        terminal.draw(|frame| draw_dual(frame, port, result, selected))?;
+        if signal.load(Ordering::Acquire) {
+            return Ok(Navigation::Quit);
+        }
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            if key.code == KeyCode::Esc && from_menu {
+                return Ok(Navigation::Back);
+            }
+            if quit_key(key) {
+                return Ok(Navigation::Quit);
+            }
+            if matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+            ) {
+                selected = if selected == Direction::Download {
+                    Direction::Upload
+                } else {
+                    Direction::Download
+                };
+            }
+        }
+    }
+}
+pub fn run_both(port: u16, signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let (result, navigation, fatal) = dual_workers(&mut terminal, port, &signal, false);
+    if !fatal && navigation != Some(Navigation::Quit) {
+        dual_results(&mut terminal, port, &result, &signal, false)?;
+    }
+    if result.complete() {
+        Ok(())
+    } else {
+        Err(result.summary(port).into())
     }
 }
 
@@ -680,8 +907,28 @@ pub fn interactive(signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Er
                     return Ok(());
                 }
             }
+            Action::Both(port) => {
+                let (result, navigation, fatal) = dual_workers(&mut terminal, port, &signal, true);
+                if fatal {
+                    return Err(result.summary(port).into());
+                }
+                if navigation == Some(Navigation::Quit) {
+                    if result.download.is_some() {
+                        return Err(result.summary(port).into());
+                    }
+                    return Ok(());
+                }
+                if dual_results(&mut terminal, port, &result, &signal, true)? == Navigation::Quit {
+                    return Ok(());
+                }
+                menu.notice(if result.complete() {
+                    "Both directions complete"
+                } else {
+                    "Dual test incomplete"
+                });
+            }
             Action::Loopback(port, direction) => {
-                match run_worker(&mut terminal, port, direction, &signal, true)? {
+                match run_worker(&mut terminal, port, direction, &signal, true, false)? {
                     WorkOutcome::Complete(stats) => {
                         if results(
                             &mut terminal,
@@ -713,6 +960,48 @@ mod tests {
             crate::parser::parse(include_bytes!("../fixtures/offline.json")).unwrap(),
             Source::Offline,
         )
+    }
+    #[test]
+    fn dual_card_shows_separate_complete_and_partial_metrics_on_small_and_wide_terminals() {
+        let fixture = || parser::parse(include_bytes!("../fixtures/offline.json")).unwrap();
+        let full = runner::run_both_with(|_| Ok::<_, runner::RunError>(fixture()));
+        let partial = runner::run_both_with(|dir| {
+            if dir == Direction::Download {
+                Ok(fixture())
+            } else {
+                Err(runner::RunError::Cancelled)
+            }
+        });
+        for (width, height) in [(40, 12), (80, 24), (120, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| draw_dual(f, 5201, &full, Direction::Upload))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Status: Complete"));
+            assert!(text.contains("Download: 118.00 Mbps"));
+            assert!(text.contains("Upload: 118.00 Mbps"));
+            terminal
+                .draw(|f| draw_dual(f, 5201, &partial, Direction::Download))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Status: Partial / incomplete"));
+            assert!(text.contains("Download: 118.00 Mbps"));
+            assert!(text.contains("Upload: incomplete"));
+            assert!(!text.contains("Upload: 118.00 Mbps"));
+        }
     }
     #[test]
     fn paging_never_exceeds_bounds() {
@@ -747,7 +1036,7 @@ mod tests {
         t.draw(|frame| {
             draw_running(
                 frame,
-                (5201, Direction::Upload),
+                (5201, Direction::Upload, false),
                 Duration::from_secs(1),
                 false,
                 false,
@@ -845,7 +1134,7 @@ mod tests {
             t.draw(|f| {
                 draw_running(
                     f,
-                    (65535, direction),
+                    (65535, direction, false),
                     Duration::from_secs(1),
                     false,
                     true,
@@ -1019,7 +1308,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                (5201, Direction::Upload),
+                (5201, Direction::Upload, false),
                 Duration::from_secs(1),
                 false,
                 false,
@@ -1045,7 +1334,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                (5201, Direction::Upload),
+                (5201, Direction::Upload, false),
                 Duration::from_secs(1),
                 false,
                 false,
@@ -1061,7 +1350,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                (5201, Direction::Upload),
+                (5201, Direction::Upload, false),
                 Duration::from_secs(2),
                 false,
                 true,
@@ -1077,7 +1366,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                (5201, Direction::Upload),
+                (5201, Direction::Upload, false),
                 Duration::from_secs(2),
                 true,
                 true,

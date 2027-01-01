@@ -21,6 +21,7 @@ use tokio::{
 };
 
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(8);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STDOUT_LIMIT: usize = 4 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
 
@@ -171,7 +172,9 @@ async fn terminate(child: &mut Child) -> io::Result<()> {
         {
             return Err(err);
         }
-        child.wait().await?;
+        time::timeout(CLEANUP_TIMEOUT, child.wait())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "child reap timed out"))??;
     }
     Ok(())
 }
@@ -443,6 +446,79 @@ pub fn run_loopback(
     Ok(stats)
 }
 
+/// Every callback owns one completed (and reaped) leg. No second callback
+/// follows a failed first leg; no concurrent children or retry.
+pub struct DualResult<E> {
+    pub download: Option<Stats>,
+    pub upload: Option<Stats>,
+    pub failure: Option<(Direction, E)>,
+}
+impl<E: fmt::Display> DualResult<E> {
+    pub fn complete(&self) -> bool {
+        self.download.is_some() && self.upload.is_some() && self.failure.is_none()
+    }
+    pub fn summary(&self, port: u16) -> String {
+        let mut out = format!(
+            "DUAL LOOPBACK 127.0.0.1:{port} (not internet speed)\nStatus: {}\n",
+            if self.complete() {
+                "Complete"
+            } else if self.download.is_some() {
+                "Partial"
+            } else {
+                "Failed / incomplete"
+            }
+        );
+        for (dir, stats) in [
+            (Direction::Download, &self.download),
+            (Direction::Upload, &self.upload),
+        ] {
+            if let Some(stats) = stats {
+                out.push_str(&format!(
+                    "{}: Complete\n{}",
+                    dir.label(),
+                    stats.summary(parser::Source::Loopback(port, dir))
+                ));
+            } else if let Some((failed, err)) = &self.failure
+                && *failed == dir
+            {
+                out.push_str(&format!("{}: Incomplete ({err})\n", dir.label()));
+            } else {
+                out.push_str(&format!("{}: Not started\n", dir.label()));
+            }
+        }
+        out
+    }
+}
+pub fn run_both_with<E>(mut leg: impl FnMut(Direction) -> Result<Stats, E>) -> DualResult<E> {
+    let mut result = DualResult {
+        download: None,
+        upload: None,
+        failure: None,
+    };
+    for dir in [Direction::Download, Direction::Upload] {
+        match leg(dir) {
+            Ok(stats) => match dir {
+                Direction::Download => result.download = Some(stats),
+                Direction::Upload => result.upload = Some(stats),
+            },
+            Err(err) => {
+                result.failure = Some((dir, err));
+                break;
+            }
+        }
+    }
+    result
+}
+pub fn run_both(port: u16, cancel: &AtomicBool) -> DualResult<RunError> {
+    run_both_with(|dir| {
+        if cancel.load(Ordering::Acquire) {
+            Err(RunError::Cancelled)
+        } else {
+            run_loopback(port, dir, cancel)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +558,56 @@ mod tests {
         }
         std::process::exit(0);
     }
+    #[test]
+    fn both_legs_are_sequential_and_failures_preserve_only_completed_results() {
+        let fixture = || parser::parse(include_bytes!("../fixtures/offline.json")).unwrap();
+        let mut order = Vec::new();
+        let result = run_both_with(|dir| {
+            order.push(dir);
+            Ok::<_, RunError>(fixture())
+        });
+        assert_eq!(order, [Direction::Download, Direction::Upload]);
+        assert!(result.complete());
+        assert!(result.summary(5201).contains("Status: Complete"));
+
+        order.clear();
+        let first = run_both_with(|dir| {
+            order.push(dir);
+            Err::<Stats, _>(RunError::Timeout)
+        });
+        assert_eq!(order, [Direction::Download]);
+        assert!(!first.complete());
+        assert!(first.download.is_none() && first.upload.is_none());
+        assert!(first.summary(5201).contains("Upload: Not started"));
+
+        for cancelled in [false, true] {
+            order.clear();
+            let partial = run_both_with(|dir| {
+                order.push(dir);
+                if dir == Direction::Download {
+                    Ok(fixture())
+                } else if cancelled {
+                    Err(RunError::Cancelled)
+                } else {
+                    Err(RunError::Timeout)
+                }
+            });
+            assert_eq!(order, [Direction::Download, Direction::Upload]);
+            assert!(!partial.complete());
+            assert!(partial.download.is_some() && partial.upload.is_none());
+            let text = partial.summary(5201);
+            assert!(text.contains("Status: Partial"));
+            assert!(text.contains("Download: Complete"));
+            assert!(text.contains("Upload: Incomplete"));
+            assert!(!text.contains("Upload: Complete"));
+        }
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            run_both(5201, &cancel).failure,
+            Some((Direction::Download, RunError::Cancelled))
+        ));
+    }
+
     #[test]
     fn direct_loopback_arguments_are_bounded() {
         let cmd = command(5201, Direction::Upload);

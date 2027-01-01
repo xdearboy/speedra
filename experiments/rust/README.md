@@ -31,6 +31,7 @@ cargo build --locked --release
 python3 smoke.py
 python3 menu_smoke.py
 python3 streaming_smoke.py
+python3 dual_smoke.py
 ```
 
 The default or explicit `--interactive` entry opens a TTY-only selection
@@ -38,7 +39,7 @@ menu. Choose Offline demo (bundled recorded fixture, no process or network)
 or Own loopback (literal IPv4 127.0.0.1 only); nothing starts until Enter.
 Up/Down/Tab switches the selection, and on loopback the port field accepts
 only ASCII digits 1–65535 (Backspace deletes, Ctrl-U clears). Left/Right
-selects Upload (default) or Download without starting anything. Invalid input
+cycles Upload (default), Download, or Both without starting anything. Invalid input
 stays rejected until Backspace or Ctrl-U; a later digit cannot silently turn
 an invalid edit into a valid port. On terminals that support bracketed paste,
 pasting a complete valid port replaces the field but never starts a test.
@@ -91,15 +92,35 @@ Then, from `experiments/rust`, run a local test:
 # optional --plain after --download (or --upload)
 ```
 
-This mode accepts only a port (1–65535), optional explicit --upload/--download
-and --plain, always uses the literal target
+This mode accepts only a port (1–65535), optional explicit
+`--upload` / `--download` / `--both`, and `--plain`, always uses the literal target
 `127.0.0.1`, and requests a single TCP stream for two seconds at 10 Mbit/s.
 It invokes a trusted iperf3 executable from PATH directly without a shell or
 arbitrary arguments. That rate is a requested pacing limit, not a measured
 Internet speed or a strict per-packet bandwidth cap. Upload is client-to-server;
-Download requests iperf3 reverse mode (-R), server-to-client. One selected
-leg per invocation; no automatic second or simultaneous bidirectional test.
-Use a fresh owned one-off server for each direction. Final throughput is sender-side
+Download requests iperf3 reverse mode (-R), server-to-client. One selected leg per invocation by default; no automatic second or simultaneous
+bidirectional test. Use a fresh owned one-off server for each single direction.
+
+For an explicitly selected **Both** test, use your own persistent server (no
+`-1`), bound to the same loopback address, and stop it after the test:
+
+```sh
+iperf3 -s -B 127.0.0.1 -p 5201
+# in another terminal:
+./target/release/speedra-rust --loopback 5201 --both
+# or --both --plain for text output
+```
+
+Both runs Download then Upload sequentially, with one active child at most.
+Each leg retains the existing two-second / one-stream / requested 10 Mbit/s
+bounds and gets a fresh progress snapshot. No next leg follows failure,
+cancellation or timeout of the first; if the second fails or is cancelled,
+the completed first result is retained in a **Partial / incomplete** card
+and plain output is nonzero. A one-off server intentionally cannot serve
+both legs. No rates are averaged or estimated. In the combined results card
+arrows select the individual client-interval chart in wide terminals.
+Each leg has an independent bounded probe/test/cleanup budget (2/8/2 seconds
+where applicable); the sequence contains at most two legs. Final throughput is sender-side
 (end.sum_sent), while live/client interval averages are measured at the client.
 When start.test_start.reverse is present, validate numeric 0/1 and reject a
 mismatch to the requested direction. Offline recordings without that metadata
@@ -119,18 +140,20 @@ still use final JSON; successful final results are labeled **LIVE LOOPBACK**.
 The local capability probe has its own 2-second timeout before the 8-second run.
 `q`, `Esc` or Ctrl-C cancel the live TUI; Ctrl-C cancels plain mode. The
 adapter drains stdout and stderr concurrently (4 MiB / 64 KiB limits), kills
-and waits for the child on timeout (8 seconds), cancellation or capture error,
+and waits for the child (bounded reap timeout of two seconds) on timeout (8 seconds), cancellation or capture error,
 and rejects malformed output or an unsuccessful exit. On a failed exit, only
 a bounded, escaped stream error or top-level JSON `error` diagnostic (or stderr
-fallback) is displayed; partial results are never accepted as success. Cancellation or failure
-returns a nonzero exit status without a misleading result. Fatal process kill
+fallback) is displayed; partial results are never accepted as success. Cancellation or failure returns a nonzero exit status without a misleading
+result in standalone mode; interactive menu cancellation may return to the menu.
+A partially completed explicitly selected Both test reports only completed
+per-leg results and never reports overall success. Fatal process kill
 or OS failure is outside the graceful cleanup guarantee.
 
 To exercise real local CLI and TUI streaming-before-result/completion/cancellation with own one-off
 servers (Python 3 on Linux/macOS, iperf3 installed):
 
 ```sh
-python3 loopback_smoke.py      # includes menu cancel and repeat
+python3 loopback_smoke.py      # includes menu cancel/repeat, dual/partial and dual PTY
 ```
 
 ## Validation and limitations
