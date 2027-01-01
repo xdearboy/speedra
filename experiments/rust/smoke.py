@@ -39,7 +39,7 @@ def drain(fd):
     return bytes(out)
 
 
-def check_terminal(key):
+def check_terminal(key, resize=False):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
@@ -48,6 +48,7 @@ def check_terminal(key):
     os.set_blocking(fd, False)
     out = b""
     sent = False
+    resized = False
     status = None
     try:
         deadline = time.monotonic() + 8
@@ -55,15 +56,21 @@ def check_terminal(key):
             if select.select([fd], [], [], 0.1)[0]:
                 out += drain(fd)
             # Ratatui uses cursor-position escape codes across spaces.
-            if not sent and all(marker in out for marker in (b"OFFLINE", b"FIXTURE", b"118.00 Mbps")):
-                os.write(fd, key)
-                sent = True
+            visible = all(marker in out for marker in (b"OFFLINE", b"FIXTURE", b"118.00 Mbps", b"chart"))
+            chart_points = any("\u2801" <= ch <= "\u28ff" for ch in out.decode("utf-8", errors="ignore"))
+            if not sent and visible and chart_points:
+                if resize and not resized:
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 40, 0, 0))
+                    resized = True
+                elif not resize or b"resize" in out:
+                    os.write(fd, key)
+                    sent = True
             waited, result = os.waitpid(pid, os.WNOHANG)
             if waited:
                 status = result
                 out += drain(fd)
                 break
-        assert sent, "fixture screen not rendered"
+        assert sent, "fixture chart or compact resize screen not rendered"
         assert status == 0, f"TUI exit status: {status}"
         assert b"\x1b[?1049l" in out, "alternate screen not restored"
     finally:
@@ -103,6 +110,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run("--fixture", str(invalid), "--plain").returncode != 0
     invalid.write_bytes(b"0" * (4 * 1024 * 1024 + 1))
     assert run("--fixture", str(invalid), "--plain").returncode != 0
-check_terminal(b"q")
+check_terminal(b"q", resize=True)
 check_terminal(b"\x03")
 print("Offline CLI and interactive PTY smoke passed.")

@@ -11,9 +11,11 @@ use crossterm::{
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols::Marker,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph, Wrap},
 };
 use std::{
     io::{self, Stdout, stdout},
@@ -29,8 +31,28 @@ struct State {
     stats: Stats,
     page: usize,
     source: Source,
+    chart_max: f64,
 }
 impl State {
+    fn new(stats: Stats, source: Source) -> Self {
+        // Compute once per result; only the current four exact rows are plotted.
+        let max = stats.intervals.iter().copied().fold(0.0_f64, f64::max);
+        let chart_max = if max.is_finite() && max > 0.0 {
+            max
+        } else {
+            1.0
+        };
+        Self {
+            stats,
+            page: 0,
+            source,
+            chart_max,
+        }
+    }
+    fn page_range(&self) -> std::ops::Range<usize> {
+        let first = self.page * PER_PAGE;
+        first..(first + PER_PAGE).min(self.stats.intervals.len())
+    }
     fn pages(&self) -> usize {
         self.stats.intervals.len().div_ceil(PER_PAGE).max(1)
     }
@@ -62,39 +84,213 @@ fn quit_key(key: KeyEvent) -> bool {
         && (matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
 }
-fn draw(frame: &mut Frame<'_>, state: &State) {
-    let s = &state.stats;
-    let h = Style::default()
+fn metric(value: f64) -> String {
+    // Preserve positive tiny values and avoid huge fixed-point strings.
+    if value != 0.0 && !(0.01..1_000_000.0).contains(&value.abs()) {
+        format!("{value:.2e}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResultsLayout {
+    Wide,
+    Stacked,
+    Compact,
+}
+fn results_layout(area: Rect) -> ResultsLayout {
+    if area.width >= 76 && area.height >= 18 {
+        ResultsLayout::Wide
+    } else if area.width >= 44 && area.height >= 30 {
+        ResultsLayout::Stacked
+    } else {
+        ResultsLayout::Compact
+    }
+}
+fn summary_lines(state: &State, compact: bool) -> Vec<Line<'static>> {
+    let stats = &state.stats;
+    let highlight = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
-    let mut lines = vec![
-        Line::from(Span::styled("SPEEDRA / 2.0 LAB", h)),
-        Line::from(state.source.label()),
-        Line::from(Span::styled(format!("Throughput   {:.2} Mbps", s.mbps), h)),
-        Line::from(format!("RTT          {}", s.rtt_text())),
-        Line::from(format!("Bytes        {}", s.bytes)),
-        Line::from(format!("Duration     {:.2} s", s.seconds)),
-        Line::from(format!("Retransmits  {}", s.retransmits_text())),
-        Line::from(format!(
-            "Intervals ({} total) / page {} of {}",
-            s.intervals.len(),
-            state.page + 1,
-            state.pages()
-        )),
-    ];
-    for (i, mbps) in s
-        .intervals
-        .iter()
-        .enumerate()
-        .skip(state.page * PER_PAGE)
-        .take(PER_PAGE)
-    {
-        lines.push(Line::from(format!("  #{}  {mbps:.2} Mbps", i + 1)));
+    let rtt = stats
+        .rtt_ms
+        .map_or_else(|| "n/a".into(), |value| format!("{} ms", metric(value)));
+    let duration = metric(stats.seconds);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Throughput   {} Mbps", metric(stats.mbps)),
+        highlight,
+    ))];
+    if compact {
+        lines.extend([
+            Line::from(format!("RTT {rtt} | Duration {duration} s")),
+            Line::from(format!(
+                "Bytes {} | Retrans {}",
+                stats.bytes,
+                stats.retransmits_text()
+            )),
+        ]);
+    } else {
+        lines.extend([
+            Line::from(format!("RTT          {rtt}")),
+            Line::from(format!("Bytes        {}", stats.bytes)),
+            Line::from(format!("Duration     {duration} s")),
+            Line::from(format!("Retransmits  {}", stats.retransmits_text())),
+        ]);
     }
-    lines.extend([Line::from(""), Line::from("Left/Right: page | q/Esc: quit")]);
+    lines.push(Line::from(format!(
+        "Intervals ({} total) / page {} of {}",
+        stats.intervals.len(),
+        state.page + 1,
+        state.pages()
+    )));
+    if stats.intervals.is_empty() {
+        lines.push(Line::from("No recorded intervals"));
+    }
+    for i in state.page_range() {
+        lines.push(Line::from(format!(
+            "  #{}  {} Mbps",
+            i + 1,
+            metric(stats.intervals[i])
+        )));
+    }
+    lines
+}
+#[derive(Debug)]
+struct PagePlot {
+    points: Vec<(f64, f64)>,
+    x_bounds: [f64; 2],
+    indices: Vec<String>,
+}
+fn page_plot(state: &State) -> Option<PagePlot> {
+    let range = state.page_range();
+    if range.is_empty() {
+        return None;
+    }
+    let first = range.start + 1;
+    let last = range.end;
+    // Internal Y normalization prevents overflow/underflow in canvas pixel
+    // arithmetic. Displayed labels are actual zero-to-global-max Mbps.
+    let points = range
+        .map(|i| ((i + 1) as f64, state.stats.intervals[i] / state.chart_max))
+        .collect();
+    let (x_bounds, indices) = if last == first {
+        // Center the sole measured point with matching centered index label;
+        // there is no invented next interval at the chart endpoint.
+        (
+            [first as f64 - 0.5, first as f64 + 0.5],
+            vec![String::new(), format!("#{first}"), String::new()],
+        )
+    } else {
+        (
+            [first as f64, last as f64],
+            vec![format!("#{first}"), format!("#{last}")],
+        )
+    };
+    Some(PagePlot {
+        points,
+        x_bounds,
+        indices,
+    })
+}
+fn draw_chart(frame: &mut Frame<'_>, area: Rect, state: &State) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Interval chart (page) | Mbps ");
+    let Some(plot) = page_plot(state) else {
+        frame.render_widget(Paragraph::new("No recorded intervals").block(block), area);
+        return;
+    };
+    let color = Style::default().fg(Color::Cyan);
+    let axis = Style::default().fg(Color::DarkGray);
+    let dataset = Dataset::default()
+        .marker(Marker::Braille)
+        .graph_type(if plot.points.len() > 1 {
+            GraphType::Line
+        } else {
+            GraphType::Scatter
+        })
+        .style(color)
+        .data(&plot.points);
+    let chart = Chart::new(vec![dataset])
+        .block(block)
+        .x_axis(
+            Axis::default()
+                .style(axis)
+                .bounds(plot.x_bounds)
+                .labels(plot.indices),
+        )
+        .y_axis(
+            Axis::default()
+                .style(axis)
+                .bounds([0.0, 1.0])
+                .labels(["0".into(), metric(state.chart_max)]),
+        );
+    frame.render_widget(chart, area);
+}
+fn draw(frame: &mut Frame<'_>, state: &State) {
+    let area = frame.area();
+    if area.is_empty() {
+        return;
+    }
+    let mode = results_layout(area);
+    let source = match state.source {
+        Source::Loopback(port) if mode == ResultsLayout::Compact => {
+            format!("LIVE LOOPBACK 127.0.0.1:{port}\nnot internet speed")
+        }
+        source => source.label(),
+    };
+    let source_height = if !source.contains('\n') && source.len() <= usize::from(area.width) {
+        1
+    } else {
+        2
+    };
+    let [title, provenance, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(source_height),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     frame.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL)),
-        frame.area(),
+        Paragraph::new("SPEEDRA / 2.0 LAB").style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        title,
+    );
+    frame.render_widget(Paragraph::new(source).wrap(Wrap { trim: true }), provenance);
+    let compact = mode == ResultsLayout::Compact;
+    let summary = Paragraph::new(summary_lines(state, compact));
+    match mode {
+        ResultsLayout::Wide => {
+            let [summary_area, chart_area] =
+                Layout::horizontal([Constraint::Length(38), Constraint::Min(0)]).areas(body);
+            frame.render_widget(
+                summary.block(Block::default().borders(Borders::ALL).title(" Results ")),
+                summary_area,
+            );
+            draw_chart(frame, chart_area, state);
+        }
+        ResultsLayout::Stacked => {
+            let [summary_area, chart_area] =
+                Layout::vertical([Constraint::Length(12), Constraint::Min(0)]).areas(body);
+            frame.render_widget(
+                summary.block(Block::default().borders(Borders::ALL).title(" Results ")),
+                summary_area,
+            );
+            draw_chart(frame, chart_area, state);
+        }
+        ResultsLayout::Compact => frame.render_widget(summary, body),
+    }
+    let hint = if compact {
+        "Arrows: page | q/Esc: quit | resize"
+    } else {
+        "Left/Right: page | q/Esc: quit"
+    };
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
+        footer,
     );
 }
 // Restores the terminal on setup errors, draw errors and unwinding.
@@ -120,11 +316,7 @@ fn results(
     source: Source,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
-    let mut state = State {
-        stats,
-        page: 0,
-        source,
-    };
+    let mut state = State::new(stats, source);
     loop {
         terminal.draw(|frame| draw(frame, &state))?;
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -211,11 +403,10 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     fn state() -> State {
-        State {
-            stats: crate::parser::parse(include_bytes!("../fixtures/offline.json")).unwrap(),
-            page: 0,
-            source: Source::Offline,
-        }
+        State::new(
+            crate::parser::parse(include_bytes!("../fixtures/offline.json")).unwrap(),
+            Source::Offline,
+        )
     }
     #[test]
     fn paging_never_exceeds_bounds() {
@@ -271,5 +462,143 @@ mod tests {
             .collect();
         assert!(content.contains("LIVE LOOPBACK (127.0.0.1:5201, not internet speed)"));
         assert!(!content.contains("OFFLINE FIXTURE"));
+    }
+    fn screen(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn render_state(state: &State, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, state)).unwrap();
+        screen(&terminal)
+    }
+    fn has_chart_points(screen: &str) -> bool {
+        screen
+            .chars()
+            .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+    }
+    #[test]
+    fn responsive_chart_and_compact_results_show_actual_data() {
+        let s = state();
+        for (width, height) in [(80, 24), (120, 40), (60, 35)] {
+            let rendered = render_state(&s, width, height);
+            assert!(rendered.contains("OFFLINE FIXTURE"));
+            assert!(rendered.contains("118.00 Mbps"));
+            assert!(rendered.contains("#1  105.00 Mbps"));
+            assert!(rendered.contains("#4  130.00 Mbps"));
+            assert!(rendered.contains("Interval chart (page)"), "{rendered}");
+            assert!(
+                rendered.contains("Interval chart (page) | Mbps"),
+                "{rendered}"
+            );
+            assert!(has_chart_points(&rendered), "{rendered}");
+        }
+        let compact = render_state(&s, 40, 12);
+        assert!(compact.contains("OFFLINE FIXTURE"), "{compact}");
+        assert!(compact.contains("118.00 Mbps"));
+        assert!(compact.contains("12.75 ms"));
+        assert!(compact.contains("Duration 5.00 s"));
+        assert!(compact.contains("Bytes 73750000"));
+        assert!(compact.contains("#1  105.00 Mbps"));
+        assert!(compact.contains("#4  130.00 Mbps"), "{compact}");
+        assert!(compact.contains("q/Esc: quit"));
+        assert!(!compact.contains("Interval chart"));
+        assert!(!has_chart_points(&compact));
+        let mut live = state();
+        live.source = Source::Loopback(5201);
+        let small_live = render_state(&live, 40, 12);
+        assert!(small_live.contains("LIVE LOOPBACK"));
+        assert!(small_live.contains("not internet speed"));
+        assert!(small_live.contains("#4  130.00 Mbps"), "{small_live}");
+        assert!(!small_live.contains("OFFLINE FIXTURE"));
+        let _very_small = render_state(&s, 8, 3);
+    }
+    #[test]
+    fn plot_uses_original_page_indices_and_one_scale_across_pages() {
+        let mut s = state();
+        let first = page_plot(&s).unwrap();
+        assert_eq!(s.chart_max, 130.0);
+        assert_eq!(first.x_bounds, [1.0, 4.0]);
+        assert_eq!(first.indices, ["#1", "#4"]);
+        assert_eq!(first.points.len(), 4);
+        for (index, point) in first.points.iter().enumerate() {
+            assert_eq!(point.0, (index + 1) as f64);
+            assert_eq!(point.1, s.stats.intervals[index] / 130.0);
+        }
+        s.next();
+        assert_eq!(s.chart_max, 130.0);
+        let second = page_plot(&s).unwrap();
+        assert_eq!(second.x_bounds, [4.5, 5.5]);
+        assert_eq!(second.indices, ["", "#5", ""]);
+        assert_eq!(second.points, vec![(5.0, 125.0 / 130.0)]);
+        let rendered = render_state(&s, 80, 24);
+        assert!(has_chart_points(&rendered), "{rendered}");
+        assert!(rendered.contains("#5  125.00 Mbps"));
+        assert!(!rendered.contains("#1  105.00 Mbps"));
+    }
+    #[test]
+    fn plot_bounds_are_finite_for_zero_equal_empty_tiny_and_large_values() {
+        for samples in [
+            vec![],
+            vec![0.0; 4],
+            vec![5.25; 4],
+            vec![f64::from_bits(1), f64::MIN_POSITIVE],
+            vec![0.0, f64::MAX / 1e6],
+        ] {
+            let mut stats = state().stats;
+            stats.intervals = samples.clone();
+            let s = State::new(stats, Source::Offline);
+            assert!(s.chart_max.is_finite() && s.chart_max > 0.0);
+            let rendered = render_state(&s, 120, 40);
+            if samples.is_empty() {
+                assert!(page_plot(&s).is_none());
+                assert!(rendered.contains("No recorded intervals"));
+                assert!(!has_chart_points(&rendered));
+            } else {
+                let plot = page_plot(&s).unwrap();
+                assert!(
+                    plot.x_bounds[0].is_finite()
+                        && plot.x_bounds[1].is_finite()
+                        && plot.x_bounds[0] < plot.x_bounds[1]
+                );
+                assert_eq!(plot.points.len(), samples.len());
+                for ((i, y), sample) in plot.points.iter().zip(&samples) {
+                    assert!(i.is_finite() && y.is_finite() && (0.0..=1.0).contains(y));
+                    assert_eq!(*y, *sample / s.chart_max);
+                }
+                assert!(has_chart_points(&rendered), "{rendered}");
+            }
+        }
+        assert_ne!(metric(f64::from_bits(1)), "0.00");
+    }
+    #[test]
+    fn resize_preserves_page_and_exact_interval_provider() {
+        let mut s = state();
+        let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        t.draw(|frame| draw(frame, &s)).unwrap();
+        assert!(screen(&t).contains("Interval chart"));
+        s.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        t.backend_mut().resize(40, 12);
+        t.draw(|frame| draw(frame, &s)).unwrap();
+        assert_eq!(s.page, 1);
+        let compact = screen(&t);
+        assert!(compact.contains("#5  125.00 Mbps"));
+        assert!(!compact.contains("#1  105.00 Mbps"));
+        assert!(!compact.contains("Interval chart"));
+        t.backend_mut().resize(80, 24);
+        t.draw(|frame| draw(frame, &s)).unwrap();
+        let resized = screen(&t);
+        assert!(resized.contains("#5  125.00 Mbps"));
+        assert!(resized.contains("Interval chart"));
+        s.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        t.draw(|frame| draw(frame, &s)).unwrap();
+        let first = screen(&t);
+        assert!(first.contains("#1  105.00 Mbps"));
+        assert!(!first.contains("#5  125.00 Mbps"));
     }
 }

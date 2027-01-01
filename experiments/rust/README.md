@@ -31,8 +31,15 @@ python3 smoke.py
 
 The TUI shows total bandwidth, optional RTT, bytes, duration, optional
 retransmits and the original interval order. Use arrows to page and `q`,
-`Esc` or Ctrl-C to exit. It requires a TTY, or use `--plain` for redirected
-output. Fixtures must be regular files containing UTF-8 iperf3 JSON, bounded
+`Esc` or Ctrl-C to exit. Results includes a Ratatui chart of the **current
+page's actual recorded intervals** (up to four), with original interval numbers
+on X and a fixed zero-to-recording-maximum Mbps scale on Y (0–1 Mbps for
+all-zero data, without changing samples). A single interval is a point; zero
+values stay zero; an empty recording says no intervals. Wider
+terminals have a side-by-side layout, tall/narrow windows stack results and chart,
+and small terminals use the compact textual list. Resizing preserves the page.
+This is a final-result chart, not simulated or live streaming rate data.
+It requires a TTY, or use `--plain` for redirected output. Fixtures must be regular files containing UTF-8 iperf3 JSON, bounded
 at 4 MiB. The example is clearly marked as synthetic, not a live benchmark.
 Malformed interval rows are rejected rather than skipped; rates of zero are
 valid. RTT is converted from microseconds to milliseconds. For parity with v1,
@@ -88,8 +95,9 @@ python3 loopback_smoke.py
 Parser tests cover fractional/zero bandwidth, optional RTT/receiver fallback,
 invalid and missing fields, malformed interval rows, trailing data and invalid
 UTF-8 even in unknown fields. The
-Ratatui TestBackend exercises original interval numbering and pagination;
-PTY smoke exercises actual routing, exit and alternate-screen restoration.
+Ratatui TestBackend exercises original interval numbering, pagination, chart
+bounds for zero/equal/empty/tiny/large values, resize and compact layout;
+PTY smoke exercises actual routing, resize, exit and alternate-screen restoration.
 Runner tests use direct fake subprocesses to check both output pipes, overflow,
 missing executable, timeout, cancellation, reaping and nonzero exit handling.
 
