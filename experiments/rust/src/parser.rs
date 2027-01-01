@@ -9,12 +9,9 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Utf8(err) => write!(
-                out,
-                "Invalid iperf3 JSON fixture: fixture must be UTF-8 ({err})"
-            ),
-            Self::Json(err) => write!(out, "Invalid iperf3 JSON fixture: {err}"),
-            Self::Invalid(field) => write!(out, "Invalid iperf3 JSON fixture: {field}"),
+            Self::Utf8(err) => write!(out, "Invalid iperf3 JSON: input must be UTF-8 ({err})"),
+            Self::Json(err) => write!(out, "Invalid iperf3 JSON: {err}"),
+            Self::Invalid(field) => write!(out, "Invalid iperf3 JSON: {field}"),
         }
     }
 }
@@ -22,6 +19,19 @@ impl Error for ParseError {}
 impl From<serde_json::Error> for ParseError {
     fn from(err: serde_json::Error) -> Self {
         Self::Json(err)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Offline,
+    Loopback(u16),
+}
+impl Source {
+    pub fn label(self) -> String {
+        match self {
+            Self::Offline => "OFFLINE FIXTURE (not a live measurement)".into(),
+            Self::Loopback(port) => format!("LIVE LOOPBACK (127.0.0.1:{port}, not internet speed)"),
+        }
     }
 }
 #[derive(Debug, PartialEq)]
@@ -42,9 +52,10 @@ impl Stats {
         self.retransmits
             .map_or_else(|| "n/a".into(), |n| n.to_string())
     }
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, source: Source) -> String {
         format!(
-            "OFFLINE FIXTURE (not a live measurement)\nThroughput: {:.2} Mbps\nRTT: {}\nBytes: {}\nDuration: {:.2} s\nRetransmits: {}\nIntervals: {}\n",
+            "{}\nThroughput: {:.2} Mbps\nRTT: {}\nBytes: {}\nDuration: {:.2} s\nRetransmits: {}\nIntervals: {}\n",
+            source.label(),
             self.mbps,
             self.rtt_text(),
             self.bytes,

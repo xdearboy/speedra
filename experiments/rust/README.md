@@ -2,8 +2,9 @@
 
 Experimental candidate for Speedra 2.0, built using native Rust and Ratatui.
 The existing TypeScript application and its CI/releases stay unchanged. This
-initial increment only displays local iperf3 JSON recordings and performs no
-network requests or network tests.
+experimental package displays local iperf3 JSON recordings, and supports an
+explicit, short, bounded test against your own IPv4 loopback server only. It
+never contacts external addresses. No server is automatically installed or started.
 
 ## Build and run
 
@@ -38,6 +39,48 @@ valid. RTT is converted from microseconds to milliseconds. For parity with v1,
 a present sender RTT takes precedence over receiver RTT, while nonpositive
 RTT is unavailable (so a present zero sender RTT still displays n/a).
 
+## Explicit local loopback mode
+
+With iperf3 3.18 (the tested version) installed on your PATH, start your own
+one-off server in a separate terminal, bound to IPv4 loopback:
+
+```sh
+iperf3 -s -1 -B 127.0.0.1 -p 5201
+```
+
+Then, from `experiments/rust`, run a local test:
+
+```sh
+./target/release/speedra-rust --loopback 5201
+# or, on a fresh one-off server:
+./target/release/speedra-rust --loopback 5201 --plain
+```
+
+This mode accepts only a port (1–65535), always uses the literal target
+`127.0.0.1`, and requests a single TCP stream for two seconds at 10 Mbit/s.
+It invokes a trusted iperf3 executable from PATH directly without a shell or
+arbitrary arguments. That rate is a requested pacing limit, not a measured
+Internet speed or a strict per-packet bandwidth cap. Never point it at a
+forwarded/proxied local port intended to reach an external network.
+
+Classic iperf3 `-J` provides a complete JSON document at completion, not a
+verified live interval stream. While running, the TUI displays the actual
+elapsed time and lifecycle state, not estimated throughput. On completion,
+only successful parsed final results appear, labeled **LIVE LOOPBACK**.
+`q`, `Esc` or Ctrl-C cancel the live TUI; Ctrl-C cancels plain mode. The
+adapter drains stdout and stderr concurrently (4 MiB / 64 KiB limits), kills
+and waits for the child on timeout (8 seconds), cancellation or capture error,
+and rejects malformed output or an unsuccessful exit. Cancellation or failure
+returns a nonzero exit status without a misleading result. Fatal process kill
+or OS failure is outside the graceful cleanup guarantee.
+
+To exercise real local CLI and TUI completion/cancellation with own one-off
+servers (Python 3 on Linux/macOS, iperf3 installed):
+
+```sh
+python3 loopback_smoke.py
+```
+
 ## Validation and limitations
 
 Parser tests cover fractional/zero bandwidth, optional RTT/receiver fallback,
@@ -45,10 +88,11 @@ invalid and missing fields, malformed interval rows, trailing data and invalid
 UTF-8 even in unknown fields. The
 Ratatui TestBackend exercises original interval numbering and pagination;
 PTY smoke exercises actual routing, exit and alternate-screen restoration.
+Runner tests use direct fake subprocesses to check both output pipes, overflow,
+missing executable, timeout, cancellation, reaping and nonzero exit handling.
 
-The experiment does not yet include a live iperf3 subprocess adapter, server
-selection or registry, geolocation, configuration, install tooling, external
-measurements, release or deployments. A later loopback-only process adapter
-must bound runtime/output, support cancellation, drain output and reap the
-child. Do not compare this small prototype's startup or binary size with the
+The experiment does not yet include a server selector or registry, geolocation,
+configuration, install tooling, actual streaming interval events, external
+measurements, release or deployments. Only Linux x86-64 with iperf3 3.18 was
+exercised for the live local path. Do not compare this small prototype's startup or binary size with the
 feature-complete original as if they were equivalent applications.

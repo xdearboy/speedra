@@ -1,4 +1,7 @@
-use crate::parser::Stats;
+use crate::{
+    parser::{Source, Stats},
+    runner,
+};
 use crossterm::{
     cursor::Show,
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -12,11 +15,20 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use std::io::{self, stdout};
+use std::{
+    io::{self, Stdout, stdout},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 const PER_PAGE: usize = 4;
 struct State {
     stats: Stats,
     page: usize,
+    source: Source,
 }
 impl State {
     fn pages(&self) -> usize {
@@ -34,15 +46,21 @@ impl State {
         if key.kind != KeyEventKind::Press {
             return false;
         }
+        if quit_key(key) {
+            return true;
+        }
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), _) | (KeyCode::Esc, _) => return true,
-            (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => return true,
             (KeyCode::Left, _) | (KeyCode::Up, _) => self.previous(),
             (KeyCode::Right, _) | (KeyCode::Down, _) => self.next(),
             _ => {}
         }
         false
     }
+}
+fn quit_key(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && (matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
 }
 fn draw(frame: &mut Frame<'_>, state: &State) {
     let s = &state.stats;
@@ -51,7 +69,7 @@ fn draw(frame: &mut Frame<'_>, state: &State) {
         .add_modifier(Modifier::BOLD);
     let mut lines = vec![
         Line::from(Span::styled("SPEEDRA / 2.0 LAB", h)),
-        Line::from("OFFLINE FIXTURE - not a live measurement"),
+        Line::from(state.source.label()),
         Line::from(Span::styled(format!("Throughput   {:.2} Mbps", s.mbps), h)),
         Line::from(format!("RTT          {}", s.rtt_text())),
         Line::from(format!("Bytes        {}", s.bytes)),
@@ -95,18 +113,97 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
     }
 }
-pub fn run(stats: Stats) -> io::Result<()> {
-    let _guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut state = State { stats, page: 0 };
+type RealTerminal = Terminal<CrosstermBackend<Stdout>>;
+fn results(
+    terminal: &mut RealTerminal,
+    stats: Stats,
+    source: Source,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let mut state = State {
+        stats,
+        page: 0,
+        source,
+    };
     loop {
         terminal.draw(|frame| draw(frame, &state))?;
-        if let Event::Key(key) = event::read()?
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()?
             && state.key(key)
         {
             break;
         }
     }
+    Ok(())
+}
+pub fn run(stats: Stats) -> io::Result<()> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    results(&mut terminal, stats, Source::Offline, None)
+}
+
+fn draw_running(frame: &mut Frame<'_>, port: u16, elapsed: Duration, stopping: bool) {
+    let lines = [
+        Line::from("SPEEDRA / 2.0 LAB"),
+        Line::from(format!("LOCAL LOOPBACK: 127.0.0.1:{port}")),
+        Line::from(if stopping {
+            "Cancelling / cleaning up"
+        } else {
+            "Running iperf3 - awaiting final JSON"
+        }),
+        Line::from(format!(
+            "Elapsed: {:.1} s (timeout: {} s)",
+            elapsed.as_secs_f64(),
+            runner::RUN_TIMEOUT.as_secs()
+        )),
+        Line::from("No live rate available with classic iperf3 JSON."),
+        Line::from("q/Esc/Ctrl-C: cancel"),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines.to_vec()).block(Block::default().borders(Borders::ALL)),
+        frame.area(),
+    );
+}
+
+pub fn run_loopback(port: u16, cancel: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let started = Instant::now();
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || runner::run_loopback(port, &worker_cancel));
+    let wait = (|| -> io::Result<()> {
+        while !worker.is_finished() {
+            terminal.draw(|frame| {
+                draw_running(
+                    frame,
+                    port,
+                    started.elapsed(),
+                    cancel.load(Ordering::Acquire),
+                )
+            })?;
+            if event::poll(Duration::from_millis(100))?
+                && let Event::Key(key) = event::read()?
+                && quit_key(key)
+            {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    })();
+    // UI failure must cancel/reap the worker instead of leaving iperf3 running.
+    if wait.is_err() {
+        cancel.store(true, Ordering::Release);
+    }
+    let result = worker.join().map_err(|_| "Loopback worker panicked")?;
+    wait?;
+    let stats = result?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(runner::RunError::Cancelled.into());
+    }
+    results(&mut terminal, stats, Source::Loopback(port), Some(&cancel))?;
     Ok(())
 }
 #[cfg(test)]
@@ -117,6 +214,7 @@ mod tests {
         State {
             stats: crate::parser::parse(include_bytes!("../fixtures/offline.json")).unwrap(),
             page: 0,
+            source: Source::Offline,
         }
     }
     #[test]
@@ -145,5 +243,33 @@ mod tests {
         assert!(content.contains("12.75 ms"));
         assert!(content.contains("#5  125.00 Mbps"));
         assert!(!content.contains("#1  105.00 Mbps"));
+    }
+    #[test]
+    fn running_and_live_results_have_distinct_truthful_provenance() {
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|frame| draw_running(frame, 5201, Duration::from_secs(1), false))
+            .unwrap();
+        let content: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(content.contains("LOCAL LOOPBACK: 127.0.0.1:5201"));
+        assert!(content.contains("Elapsed: 1.0 s"));
+        assert!(!content.contains("Throughput"));
+        let mut s = state();
+        s.source = Source::Loopback(5201);
+        t.draw(|frame| draw(frame, &s)).unwrap();
+        let content: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(content.contains("LIVE LOOPBACK (127.0.0.1:5201, not internet speed)"));
+        assert!(!content.contains("OFFLINE FIXTURE"));
     }
 }

@@ -1,0 +1,424 @@
+//! A bounded, explicit IPv4 loopback-only process adapter. No shell, DNS or public targets.
+use crate::parser::{self, Stats};
+use std::{
+    fmt, io,
+    process::{ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    time::{self, Instant},
+};
+
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(8);
+const STDOUT_LIMIT: usize = 4 * 1024 * 1024;
+const STDERR_LIMIT: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub enum RunError {
+    Io(io::Error),
+    Spawn(io::Error),
+    Overflow(&'static str),
+    Timeout,
+    Cancelled,
+    Exit(ExitStatus, String),
+    Parse(parser::ParseError),
+    Cleanup(io::Error),
+}
+impl fmt::Display for RunError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(out, "iperf3 process I/O failed: {err}"),
+            Self::Spawn(err) => write!(
+                out,
+                "Could not launch iperf3 (install it and check PATH): {err}"
+            ),
+            Self::Overflow(pipe) => write!(out, "iperf3 {pipe} exceeded the capture limit"),
+            Self::Timeout => write!(out, "Loopback test timed out; child stopped"),
+            Self::Cancelled => write!(out, "Loopback test cancelled; no result"),
+            Self::Exit(status, detail) if detail.is_empty() => {
+                write!(out, "iperf3 failed: {status}")
+            }
+            Self::Exit(status, detail) => write!(out, "iperf3 failed: {status}; stderr: {detail}"),
+            Self::Parse(err) => write!(out, "iperf3 returned unusable JSON: {err}"),
+            Self::Cleanup(err) => write!(out, "Could not confirm iperf3 cleanup: {err}"),
+        }
+    }
+}
+impl std::error::Error for RunError {}
+
+struct Captured {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn command(port: u16) -> Command {
+    let mut cmd = Command::new("iperf3");
+    // Fixed literal target, one TCP stream, two seconds at a requested 10 Mbit/s.
+    // No caller-supplied host, flags, executable path or shell interpretation.
+    cmd.args([
+        "-c",
+        "127.0.0.1",
+        "-p",
+        &port.to_string(),
+        "-t",
+        "2",
+        "-P",
+        "1",
+        "-b",
+        "10M",
+        "-J",
+    ]);
+    cmd
+}
+
+async fn read_bounded(
+    mut reader: impl AsyncRead + Unpin,
+    limit: usize,
+    pipe: &'static str,
+) -> Result<Vec<u8>, RunError> {
+    let mut result = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf).await.map_err(RunError::Io)?;
+        if n == 0 {
+            return Ok(result);
+        }
+        if n > limit - result.len() {
+            return Err(RunError::Overflow(pipe));
+        }
+        result.extend_from_slice(&buf[..n]);
+    }
+}
+
+async fn wait_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Acquire) {
+        time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn terminate(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_none() {
+        // If the process exited between try_wait and start_kill, reap it instead.
+        if let Err(err) = child.start_kill()
+            && child.try_wait()?.is_none()
+        {
+            return Err(err);
+        }
+        child.wait().await?;
+    }
+    Ok(())
+}
+
+async fn capture(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    out_limit: usize,
+    err_limit: usize,
+) -> Result<Captured, RunError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::Cancelled);
+    }
+    let deadline = Instant::now() + timeout;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate(&mut child).await.map_err(RunError::Cleanup)?;
+        return Err(RunError::Io(io::Error::other("stdout pipe unavailable")));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        drop(stdout);
+        terminate(&mut child).await.map_err(RunError::Cleanup)?;
+        return Err(RunError::Io(io::Error::other("stderr pipe unavailable")));
+    };
+    let outcome = {
+        // Drive both reads concurrently with wait; no writer can deadlock on a full pipe.
+        let complete = async {
+            let (status, stdout, stderr) = tokio::try_join!(
+                async { child.wait().await.map_err(RunError::Io) },
+                read_bounded(stdout, out_limit, "stdout"),
+                read_bounded(stderr, err_limit, "stderr"),
+            )?;
+            Ok(Captured {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancel(cancel) => Err(RunError::Cancelled),
+            _ = time::sleep_until(deadline) => Err(RunError::Timeout),
+            result = complete => result,
+        }
+    };
+    // Dropping `complete` closes both readers. Always wait/reap on failure; no
+    // detached reader tasks or unbounded output buffers survive cancellation.
+    if outcome.is_err() {
+        terminate(&mut child).await.map_err(RunError::Cleanup)?;
+    }
+    if cancel.load(Ordering::Acquire) && outcome.is_ok() {
+        return Err(RunError::Cancelled);
+    }
+    outcome
+}
+
+fn parse_output(captured: Captured) -> Result<Stats, RunError> {
+    if !captured.status.success() {
+        // Escape terminal/control characters and bound display length; never render raw stderr.
+        let detail = String::from_utf8_lossy(&captured.stderr)
+            .chars()
+            .flat_map(char::escape_default)
+            .take(300)
+            .collect();
+        return Err(RunError::Exit(captured.status, detail));
+    }
+    parser::parse(&captured.stdout).map_err(RunError::Parse)
+}
+
+pub fn run_loopback(port: u16, cancel: &AtomicBool) -> Result<Stats, RunError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(RunError::Io)?;
+    let stats = rt.block_on(async {
+        capture(
+            command(port),
+            cancel,
+            RUN_TIMEOUT,
+            STDOUT_LIMIT,
+            STDERR_LIMIT,
+        )
+        .await
+        .and_then(parse_output)
+    })?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::Cancelled);
+    }
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+    fn fake(mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "runner::tests::fake_child", "--nocapture"])
+            .env("SPEEDRA_TEST_CHILD", mode);
+        cmd
+    }
+    // A fake direct subprocess, using the test binary itself (no shell or network).
+    #[test]
+    fn fake_child() {
+        use std::io::Write;
+        let Ok(mode) = std::env::var("SPEEDRA_TEST_CHILD") else {
+            return;
+        };
+        if let Some(path) = std::env::var_os("SPEEDRA_TEST_PIDFILE") {
+            std::fs::write(path, std::process::id().to_string()).unwrap();
+        }
+        match mode.as_str() {
+            "both" => {
+                std::io::stdout().write_all(&vec![b'a'; 100_000]).unwrap();
+                std::io::stderr().write_all(&vec![b'b'; 100_000]).unwrap();
+            }
+            "wait" => std::thread::sleep(Duration::from_secs(10)),
+            "fail" => {
+                std::io::stderr().write_all(b"failure\x1b[2J").unwrap();
+                std::process::exit(7);
+            }
+            _ => panic!("unknown test child mode"),
+        }
+        std::process::exit(0);
+    }
+    #[test]
+    fn direct_loopback_arguments_are_bounded() {
+        let cmd = command(5201);
+        assert_eq!(cmd.as_std().get_program(), "iperf3");
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "-c",
+                "127.0.0.1",
+                "-p",
+                "5201",
+                "-t",
+                "2",
+                "-P",
+                "1",
+                "-b",
+                "10M",
+                "-J"
+            ]
+        );
+    }
+    #[test]
+    fn captures_both_pipes_and_rejects_overflow() {
+        let cancel = AtomicBool::new(false);
+        let runtime = rt();
+        let out = runtime
+            .block_on(capture(
+                fake("both"),
+                &cancel,
+                Duration::from_secs(3),
+                200_000,
+                200_000,
+            ))
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            out.stdout
+                .windows(100_000)
+                .any(|s| s.iter().all(|b| *b == b'a'))
+        );
+        assert_eq!(out.stderr.len(), 100_000);
+        assert!(matches!(
+            runtime.block_on(capture(
+                fake("both"),
+                &cancel,
+                Duration::from_secs(3),
+                1024,
+                200_000
+            )),
+            Err(RunError::Overflow("stdout"))
+        ));
+        assert!(matches!(
+            runtime.block_on(capture(
+                fake("both"),
+                &cancel,
+                Duration::from_secs(3),
+                200_000,
+                1024
+            )),
+            Err(RunError::Overflow("stderr"))
+        ));
+    }
+    #[test]
+    fn timeout_and_cancel_stop_child_promptly() {
+        let cancel = AtomicBool::new(false);
+        let runtime = rt();
+        let t = std::time::Instant::now();
+        assert!(matches!(
+            runtime.block_on(capture(
+                fake("wait"),
+                &cancel,
+                Duration::from_millis(100),
+                1024,
+                1024
+            )),
+            Err(RunError::Timeout)
+        ));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let t = std::time::Instant::now();
+        let result = runtime.block_on(async {
+            let signal = async {
+                time::sleep(Duration::from_millis(100)).await;
+                cancel.store(true, Ordering::Release);
+            };
+            let (result, ()) = tokio::join!(
+                capture(fake("wait"), &cancel, Duration::from_secs(3), 1024, 1024),
+                signal
+            );
+            result
+        });
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(matches!(
+            runtime.block_on(capture(
+                fake("wait"),
+                &cancel,
+                Duration::from_secs(3),
+                1024,
+                1024
+            )),
+            Err(RunError::Cancelled)
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timeout_waits_until_child_is_reaped() {
+        let path = std::env::temp_dir().join(format!("speedra-test-child-{}", std::process::id()));
+        let _file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut cmd = fake("wait");
+        cmd.env("SPEEDRA_TEST_PIDFILE", &path);
+        let cancelled = AtomicBool::new(false);
+        let result = rt().block_on(capture(cmd, &cancelled, Duration::from_secs(1), 1024, 1024));
+        let pid = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(RunError::Timeout)));
+        let pid: u32 = pid
+            .parse()
+            .expect("test child started and recorded its PID");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "test child must have been reaped"
+        );
+    }
+    #[test]
+    fn process_status_precedes_json_and_missing_exe_is_distinct() {
+        let cancel = AtomicBool::new(false);
+        let runtime = rt();
+        assert!(matches!(
+            runtime.block_on(capture(
+                Command::new("speedra-test-no-such-exe-8341"),
+                &cancel,
+                Duration::from_secs(2),
+                1024,
+                1024
+            )),
+            Err(RunError::Spawn(_))
+        ));
+        let mut failure = runtime
+            .block_on(capture(
+                fake("fail"),
+                &cancel,
+                Duration::from_secs(3),
+                1024,
+                1024,
+            ))
+            .unwrap();
+        failure.stdout = include_bytes!("../fixtures/offline.json").to_vec();
+        let err = parse_output(failure).unwrap_err();
+        assert!(matches!(err, RunError::Exit(_, _)));
+        assert!(!err.to_string().contains('\x1b'));
+        let mut success = runtime
+            .block_on(capture(
+                fake("both"),
+                &cancel,
+                Duration::from_secs(3),
+                200_000,
+                200_000,
+            ))
+            .unwrap();
+        success.stdout = include_bytes!("../fixtures/offline.json").to_vec();
+        let status = success.status;
+        assert!(parse_output(success).is_ok());
+        for invalid in [b"".as_slice(), b"{}", b"\xff"] {
+            assert!(matches!(
+                parse_output(Captured {
+                    status,
+                    stdout: invalid.to_vec(),
+                    stderr: Vec::new()
+                }),
+                Err(RunError::Parse(_))
+            ));
+        }
+    }
+}

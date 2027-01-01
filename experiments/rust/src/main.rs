@@ -1,4 +1,5 @@
 mod parser;
+mod runner;
 mod ui;
 use std::{
     env,
@@ -7,15 +8,20 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     path::Path,
     process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust --fixture FILE [--plain]\n       speedra-rust --help | --version\nOffline fixture viewer; no network requests.";
+const USAGE: &str = "Usage: speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--plain]\n       speedra-rust --help | --version\nOffline by default; --loopback explicitly runs a short local-only iperf3 test.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Help,
     Version,
     Fixture { path: OsString, plain: bool },
+    Loopback { port: u16, plain: bool },
 }
 fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
     match args {
@@ -29,8 +35,22 @@ fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
             path: path.clone(),
             plain: true,
         }),
+        [flag, port] if flag == "--loopback" => Ok(Mode::Loopback {
+            port: parse_port(port)?,
+            plain: false,
+        }),
+        [flag, port, plain] if flag == "--loopback" && plain == "--plain" => Ok(Mode::Loopback {
+            port: parse_port(port)?,
+            plain: true,
+        }),
         _ => Err(USAGE),
     }
+}
+fn parse_port(port: &OsString) -> Result<u16, &'static str> {
+    port.to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|p| *p != 0)
+        .ok_or("Loopback port must be an integer from 1 to 65535")
 }
 fn load_fixture(path: &Path) -> Result<parser::Stats, Box<dyn std::error::Error>> {
     if !fs::metadata(path)?.is_file() {
@@ -65,7 +85,7 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         Mode::Fixture { path, plain } => {
             let stats = load_fixture(Path::new(&path))?;
             if plain {
-                write_output(io::stdout().lock(), &stats.summary())?;
+                write_output(io::stdout().lock(), &stats.summary(parser::Source::Offline))?;
             } else {
                 if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                     return Err(
@@ -73,6 +93,32 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 ui::run(stats)?;
+            }
+        }
+        Mode::Loopback { port, plain } => {
+            if !plain && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+                return Err(
+                    "Interactive view needs a TTY. Use --plain for redirected output.".into(),
+                );
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let handler = Arc::clone(&cancel);
+            ctrlc::set_handler(move || handler.store(true, Ordering::Release))?;
+            if plain {
+                let _ = writeln!(
+                    io::stderr(),
+                    "Running iperf3 on 127.0.0.1:{port} (local only; Ctrl-C cancels)"
+                );
+                let stats = runner::run_loopback(port, &cancel)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(runner::RunError::Cancelled.into());
+                }
+                write_output(
+                    io::stdout().lock(),
+                    &stats.summary(parser::Source::Loopback(port)),
+                )?;
+            } else {
+                ui::run_loopback(port, cancel)?;
             }
         }
     }
@@ -123,5 +169,16 @@ mod tests {
         );
         assert!(parse_cli(&args(&["--fixture"])).is_err());
         assert!(parse_cli(&args(&["--unknown"])).is_err());
+        assert_eq!(
+            parse_cli(&args(&["--loopback", "5201", "--plain"])),
+            Ok(Mode::Loopback {
+                port: 5201,
+                plain: true
+            })
+        );
+        assert!(parse_cli(&args(&["--loopback", "0"])).is_err());
+        assert!(parse_cli(&args(&["--loopback", "65536"])).is_err());
+        assert!(parse_cli(&args(&["--loopback", "example.com"])).is_err());
+        assert!(parse_cli(&args(&["--loopback", "5201", "--host", "127.0.0.1"])).is_err());
     }
 }
