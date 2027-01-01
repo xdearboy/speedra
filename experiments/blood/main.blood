@@ -1,0 +1,241 @@
+namespace speedra_blood
+
+struct Stats {
+    mbps: f64
+    bytes: u64
+    seconds: f64
+    rtt_ms: Option<f64>
+    retransmits: Option<u64>
+    intervals: Vec<f64>
+}
+
+fn rate(bps: f64) -> Option<f64> {
+    if std.f64.is_finite(bps) && bps >= 0.0 { .Some(bps / 1000000.0) } else { .None }
+}
+
+fn get_rtt(end: std.json.DocNode) -> Option<f64> {
+    let .Some(streams) = end.get("streams") else { return .None }
+    let .Some(stream) = streams.at(0) else { return .None }
+    let sender = stream.get("sender")
+    let receiver = stream.get("receiver")
+    let rtt: Option<f64> = if sender is .Some(s) {
+        if s.get("mean_rtt") is .Some(r) { r.as_f64() } else { .None }
+    } else { .None }
+    let rtt: Option<f64> = if rtt.is_none() {
+        if receiver is .Some(s) {
+            if s.get("mean_rtt") is .Some(r) { r.as_f64() } else { .None }
+        } else { .None }
+    } else { rtt }
+    if rtt is .Some(us) {
+        if std.f64.is_finite(us) && us > 0.0 { return .Some(us / 1000.0) }
+    }
+    .None
+}
+
+fn parse_result(text: str) -> Option<Stats> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let .Some(end) = root.get("end") else { return .None }
+    let .Some(sent) = end.get("sum_sent") else { return .None }
+    let .Some(bps) = sent.get("bits_per_second") else { return .None }
+    let .Some(bps) = bps.as_f64() else { return .None }
+    let .Some(mbps) = rate(bps) else { return .None }
+    let .Some(bytes) = sent.get("bytes") else { return .None }
+    let .Some(bytes) = bytes.as_u64() else { return .None }
+    let .Some(seconds) = sent.get("seconds") else { return .None }
+    let .Some(seconds) = seconds.as_f64() else { return .None }
+    if !std.f64.is_finite(seconds) || seconds < 0.0 { return .None }
+    let retransmits: Option<u64> = if sent.get("retransmits") is .Some(r) { r.as_u64() } else { .None }
+    let .Some(items) = root.get("intervals") else { return .None }
+    if !items.is_array() { return .None }
+    let intervals: Vec<f64> = []
+    let it = items.elems()
+    while it.next(items) is .Some(item) {
+        if item.get("sum") is .Some(sum) {
+            if sum.get("bits_per_second") is .Some(val) {
+                if val.as_f64() is .Some(bps) {
+                    if rate(bps) is .Some(m) { intervals.push(m) }
+                }
+            }
+        }
+    }
+    .Some(Stats { mbps, bytes, seconds, rtt_ms: get_rtt(end), retransmits, intervals })
+}
+
+const VERSION: str = "Speedra 2.0 Blood prototype (0.1.0)"
+const USAGE: str = "Usage: speedra-blood --fixture FILE [--plain]\n       speedra-blood --help | --version\nOffline fixture viewer; no network requests.\n"
+
+fn formatted(n: f64) -> str { std.text.fmt_f64_fixed(n, 2) }
+
+fn rtt_text(stats: Stats) -> str {
+    if stats.rtt_ms is .Some(ms) { "${formatted(ms)} ms" } else { "n/a" }
+}
+
+fn retry_text(stats: Stats) -> str {
+    if stats.retransmits is .Some(n) { "$n" } else { "n/a" }
+}
+
+fn summary(stats: Stats) -> str {
+    "OFFLINE FIXTURE (not a live measurement)\nThroughput: ${formatted(stats.mbps)} Mbps\nRTT: ${rtt_text(stats)}\nBytes: ${stats.bytes}\nDuration: ${formatted(stats.seconds)} s\nRetransmits: ${retry_text(stats)}\nIntervals: ${stats.intervals.len()}\n"
+}
+
+@derive(Copy)
+enum Msg { Previous, Next }
+
+struct State {
+    stats: Stats
+    page: u64
+}
+
+fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("SPEEDRA / 2.0 LAB", .{ bold: true })
+        v.text("OFFLINE FIXTURE - not a live measurement", .{ dim: true })
+        v.text("Throughput   ${formatted(s.stats.mbps)} Mbps", .{ bold: true })
+        v.text("RTT          ${rtt_text(s.stats)}", .{})
+        v.text("Bytes        ${s.stats.bytes}", .{})
+        v.text("Duration     ${formatted(s.stats.seconds)} s", .{})
+        v.text("Retransmits  ${retry_text(s.stats)}", .{})
+        v.text("Intervals (${s.stats.intervals.len()} total)", .{ bold: true })
+        let first = s.page * 4
+        let limit = std.num.min(first + 4, s.stats.intervals.len())
+        for i in first..limit {
+            v.text("  #${i + 1}   ${formatted(s.stats.intervals[i])} Mbps", .{})
+        }
+        v.row(tui.Box {}) { mut v =>
+            v.button("previous", "Previous", .Previous)
+            v.button("next", "Next", .Next)
+        }
+        v.text("Tab: focus | Enter: select | q: quit", .{ dim: true })
+    }
+}
+
+fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Previous => {
+            if s.page > 0 { s.page -= 1 }
+            .Redraw
+        }
+        .Next => {
+            if (s.page + 1) * 4 < s.stats.intervals.len() { s.page += 1 }
+            .Redraw
+        }
+    }
+}
+
+fn on_key(ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
+}
+
+fn run_ui(move stats: Stats) -> u8 needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "Speedra 2.0 lab" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let state = State { stats, page: 0 }
+    let status = tui.run(mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(s, mut v) },
+        { mut s, move msg => update(mut s, msg) },
+        { _, ev, _ => on_key(ev) })
+    if status == 0 { 0 } else { 1 }
+}
+
+fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("$VERSION\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out(USAGE) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if args.len() < 2 || args.len() > 3 || args[0] != "--fixture" || (args.len() == 3 && args[2] != "--plain") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(args[1], 4194304) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("Could not read fixture (regular file, max 4 MiB)")
+        return 2
+    } }
+    let text = bytes.to_str() catch { std.Malformed { .. } => {
+        std.sys.Stdio.eprintln("Fixture must be UTF-8")
+        return 2
+    } }
+    let .Some(stats) = parse_result(text) else {
+        std.sys.Stdio.eprintln("Invalid iperf3 JSON fixture")
+        return 2
+    }
+    if args.len() == 3 {
+        std.sys.Stdio.write_out(summary(stats)) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Interactive view needs a TTY. Use --plain for redirected output.")
+        return 2
+    }
+    run_ui(move stats)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { cli() }
+}
+
+const DEMO: str = "{\"end\":{\"sum_sent\":{\"bits_per_second\":123456789.5,\"bytes\":4000,\"seconds\":1.25,\"retransmits\":0},\"streams\":[{\"receiver\":{\"mean_rtt\":12500}}]},\"intervals\":[{\"sum\":{\"bits_per_second\":1500000.5}}]}"
+
+test "fractional throughput, receiver RTT and interval" {
+    let .Some(s) = parse_result(DEMO) else { assert false; return }
+    assert s.mbps == 123456789.5 / 1000000.0
+    assert s.rtt_ms == .Some(12.5)
+    assert s.intervals.len() == 1
+    assert s.intervals[0] == 1500000.5 / 1000000.0
+    assert s.bytes == 4000
+    assert s.seconds == 1.25
+    assert s.retransmits == .Some(0)
+}
+
+test "zero is valid and RTT optional" {
+    let .Some(s) = parse_result("{\"end\":{\"sum_sent\":{\"bits_per_second\":0,\"bytes\":0,\"seconds\":0}},\"intervals\":[]}") else { assert false; return }
+    assert s.mbps == 0.0
+    assert s.rtt_ms.is_none()
+    assert s.retransmits.is_none()
+}
+
+test "bad JSON and missing required fields fail" {
+    assert parse_result("{").is_none()
+    assert parse_result("{}").is_none()
+    assert parse_result("{\"end\":{\"sum_sent\":{\"bits_per_second\":-1,\"bytes\":0,\"seconds\":0}},\"intervals\":[]}").is_none()
+    assert parse_result("{\"end\":{\"sum_sent\":{\"bits_per_second\":1,\"bytes\":0,\"seconds\":0}},\"intervals\":{}}").is_none()
+}
+
+
+test "headless fixture result screen and navigation" {
+    let .Some(s) = parse_result(DEMO) else { assert false; return }
+    let state = State { stats: s, page: 0 }
+    let app = tui.TestApp.new<Msg>(80, 24)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("OFFLINE FIXTURE")
+    assert app.contains("123.46 Mbps")
+    assert app.contains("12.50 ms")
+    update(mut state, .Next)
+    assert state.page == 0
+    update(mut state, .Previous)
+    assert state.page == 0
+}
+
+test "pages advance only when intervals remain" {
+    let .Some(s) = parse_result(DEMO) else { assert false; return }
+    s.intervals.push(2.0)
+    s.intervals.push(3.0)
+    s.intervals.push(4.0)
+    s.intervals.push(5.0)
+    let state = State { stats: s, page: 0 }
+    update(mut state, .Next)
+    assert state.page == 1
+    update(mut state, .Next)
+    assert state.page == 1
+    update(mut state, .Previous)
+    assert state.page == 0
+}
