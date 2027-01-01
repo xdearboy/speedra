@@ -30,6 +30,7 @@ cargo build --locked --release
 ./target/release/speedra-rust --fixture fixtures/offline.json --plain
 python3 smoke.py
 python3 menu_smoke.py
+python3 streaming_smoke.py
 ```
 
 The default or explicit `--interactive` entry opens a TTY-only selection
@@ -60,7 +61,8 @@ all-zero data, without changing samples). A single interval is a point; zero
 values stay zero; an empty recording says no intervals. Wider
 terminals have a side-by-side layout, tall/narrow windows stack results and chart,
 and small terminals use the compact textual list. Resizing preserves the page.
-This is a final-result chart, not simulated or live streaming rate data.
+The result chart uses final recorded samples; it is not simulated data.
+Interactive loopback can also show an actual interval chart during the test.
 It requires a TTY, or use `--plain` for redirected output. Fixtures must be regular files containing UTF-8 iperf3 JSON, bounded
 at 4 MiB. The example is clearly marked as synthetic, not a live benchmark.
 Malformed interval rows are rejected rather than skipped; rates of zero are
@@ -92,20 +94,27 @@ arbitrary arguments. That rate is a requested pacing limit, not a measured
 Internet speed or a strict per-packet bandwidth cap. Never point it at a
 forwarded/proxied local port intended to reach an external network.
 
-Classic iperf3 `-J` provides a complete JSON document at completion, not a
-verified live interval stream. While running, the TUI displays the actual
-elapsed time and lifecycle state, not estimated throughput. On completion,
-only successful parsed final results appear, labeled **LIVE LOOPBACK**.
+Before an interactive connection the program runs the local executable's bounded
+`--help` probe. If both `--json-stream` and `--forceflush` are advertised
+(verified with iperf3 3.18), it starts exactly one streaming run. A classic
+iperf3 lacking those flags uses `-J` final-only from the start; no failed stream
+is retried and no speed is estimated. During streaming, only actual complete
+interval events update the latest interval average and last-four chart, with
+original ordinal and observed zero-to-max Mbps labels. Omitted warm-up samples
+are excluded and retain ordinal gaps. At completion a successful, fully
+drained and validated end event becomes the final result. Classic and `--plain`
+still use final JSON; successful final results are labeled **LIVE LOOPBACK**.
+The local capability probe has its own 2-second timeout before the 8-second run.
 `q`, `Esc` or Ctrl-C cancel the live TUI; Ctrl-C cancels plain mode. The
 adapter drains stdout and stderr concurrently (4 MiB / 64 KiB limits), kills
 and waits for the child on timeout (8 seconds), cancellation or capture error,
 and rejects malformed output or an unsuccessful exit. On a failed exit, only
-a bounded, escaped top-level JSON `error` diagnostic (or stderr fallback) is
-displayed; partial results are never accepted as success. Cancellation or failure
+a bounded, escaped stream error or top-level JSON `error` diagnostic (or stderr
+fallback) is displayed; partial results are never accepted as success. Cancellation or failure
 returns a nonzero exit status without a misleading result. Fatal process kill
 or OS failure is outside the graceful cleanup guarantee.
 
-To exercise real local CLI and TUI completion/cancellation with own one-off
+To exercise real local CLI and TUI streaming-before-result/completion/cancellation with own one-off
 servers (Python 3 on Linux/macOS, iperf3 installed):
 
 ```sh
@@ -124,9 +133,13 @@ Menu reducer and TTY smoke exercise explicit Enter, malformed port validation,
 offline repeat and navigation without launching even a sentinel iperf3 process.
 Runner tests use direct fake subprocesses to check both output pipes, overflow,
 missing executable, timeout, cancellation, reaping and nonzero exit handling.
+The streaming decoder validates complete UTF-8 NDJSON lines, start/interval/end
+ordering, finite rates, omitted indices, stream/line/sample caps, nonzero exits
+and error events. A staged fake executable smoke checks a zero interval chart
+before final results, cancellation, errors and pre-probed classic fallback.
 
 The experiment does not yet include a server selector or registry, geolocation,
-configuration, install tooling, actual streaming interval events, external
+configuration, install tooling, external
 measurements, release or deployments. Only Linux x86-64 with iperf3 3.18 was
 exercised for the live local path. Do not compare this small prototype's startup or binary size with the
 feature-complete original as if they were equivalent applications.

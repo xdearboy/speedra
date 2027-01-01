@@ -42,6 +42,7 @@ pub struct Stats {
     pub rtt_ms: Option<f64>,
     pub retransmits: Option<u64>,
     pub intervals: Vec<f64>,
+    pub interval_indices: Vec<usize>,
 }
 impl Stats {
     pub fn rtt_text(&self) -> String {
@@ -71,7 +72,7 @@ struct Raw {
     intervals: Vec<Interval>,
 }
 #[derive(Deserialize)]
-struct End {
+pub(crate) struct End {
     sum_sent: Sent,
     #[serde(default)]
     streams: Vec<Stream>,
@@ -100,7 +101,7 @@ struct Stream {
 struct Rtt {
     mean_rtt: Option<f64>,
 }
-fn rate(bps: f64) -> Result<f64, ParseError> {
+pub(crate) fn rate(bps: f64) -> Result<f64, ParseError> {
     if bps.is_finite() && bps >= 0.0 {
         Ok(bps / 1_000_000.0)
     } else {
@@ -113,13 +114,27 @@ pub fn parse(input: &[u8]) -> Result<Stats, ParseError> {
     // Validate the entire input, including unknown fields that Serde may skip.
     let input = std::str::from_utf8(input).map_err(ParseError::Utf8)?;
     let raw: Raw = serde_json::from_str(input)?;
-    let sent = raw.end.sum_sent;
+    let intervals = raw
+        .intervals
+        .into_iter()
+        .map(|row| rate(row.sum.bits_per_second))
+        .collect::<Result<Vec<_>, _>>()?;
+    let indices = (1..=intervals.len()).collect();
+    stats_from_end(raw.end, intervals, indices)
+}
+
+pub(crate) fn stats_from_end(
+    end: End,
+    intervals: Vec<f64>,
+    interval_indices: Vec<usize>,
+) -> Result<Stats, ParseError> {
+    let sent = end.sum_sent;
     if !sent.seconds.is_finite() || sent.seconds < 0.0 {
         return Err(ParseError::Invalid(
             "seconds must be finite and nonnegative",
         ));
     }
-    let rtt_ms = raw.end.streams.first().and_then(|stream| {
+    let rtt_ms = end.streams.first().and_then(|stream| {
         stream
             .sender
             .as_ref()
@@ -128,11 +143,9 @@ pub fn parse(input: &[u8]) -> Result<Stats, ParseError> {
             .filter(|us| us.is_finite() && *us > 0.0)
             .map(|us| us / 1000.0)
     });
-    let intervals = raw
-        .intervals
-        .into_iter()
-        .map(|row| rate(row.sum.bits_per_second))
-        .collect::<Result<_, _>>()?;
+    if intervals.len() != interval_indices.len() {
+        return Err(ParseError::Invalid("interval indices do not match samples"));
+    }
     Ok(Stats {
         mbps: rate(sent.bits_per_second)?,
         bytes: sent.bytes,
@@ -140,8 +153,10 @@ pub fn parse(input: &[u8]) -> Result<Stats, ParseError> {
         rtt_ms,
         retransmits: sent.retransmits,
         intervals,
+        interval_indices,
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

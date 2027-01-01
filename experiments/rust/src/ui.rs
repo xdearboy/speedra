@@ -1,7 +1,8 @@
 use crate::{
     menu::{Action, Menu},
     parser::{self, Source, Stats},
-    runner,
+    runner::{self, LiveProgress, StreamMode},
+    stream::Sample,
 };
 use crossterm::{
     cursor::Show,
@@ -155,7 +156,7 @@ fn summary_lines(state: &State, compact: bool) -> Vec<Line<'static>> {
     for i in state.page_range() {
         lines.push(Line::from(format!(
             "  #{}  {} Mbps",
-            i + 1,
+            stats.interval_indices[i],
             metric(stats.intervals[i])
         )));
     }
@@ -167,29 +168,26 @@ struct PagePlot {
     x_bounds: [f64; 2],
     indices: Vec<String>,
 }
-fn page_plot(state: &State) -> Option<PagePlot> {
-    let range = state.page_range();
-    if range.is_empty() {
-        return None;
-    }
-    let first = range.start + 1;
-    let last = range.end;
-    // Internal Y normalization prevents overflow/underflow in canvas pixel
-    // arithmetic. Displayed labels are actual zero-to-global-max Mbps.
-    let points = range
-        .map(|i| ((i + 1) as f64, state.stats.intervals[i] / state.chart_max))
+fn plot_samples(samples: impl Iterator<Item = (usize, f64)>, chart_max: f64) -> Option<PagePlot> {
+    // Normalize Y internally to keep pixel arithmetic bounded; labels show
+    // actual Mbps. Each X coordinate is the original interval ordinal.
+    let points: Vec<_> = samples
+        .map(|(i, mbps)| (i as f64, mbps / chart_max))
         .collect();
-    let (x_bounds, indices) = if last == first {
-        // Center the sole measured point with matching centered index label;
-        // there is no invented next interval at the chart endpoint.
+    let first = points.first()?.0;
+    let last = points.last()?.0;
+    let (x_bounds, indices) = if first == last {
         (
-            [first as f64 - 0.5, first as f64 + 0.5],
-            vec![String::new(), format!("#{first}"), String::new()],
+            [first - 0.5, first + 0.5],
+            vec![String::new(), format!("#{}", first as usize), String::new()],
         )
     } else {
         (
-            [first as f64, last as f64],
-            vec![format!("#{first}"), format!("#{last}")],
+            [first, last],
+            vec![
+                format!("#{}", first as usize),
+                format!("#{}", last as usize),
+            ],
         )
     };
     Some(PagePlot {
@@ -198,24 +196,40 @@ fn page_plot(state: &State) -> Option<PagePlot> {
         indices,
     })
 }
-fn draw_chart(frame: &mut Frame<'_>, area: Rect, state: &State) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Interval chart (page) | Mbps ");
-    let Some(plot) = page_plot(state) else {
+fn page_plot(state: &State) -> Option<PagePlot> {
+    plot_samples(
+        state
+            .page_range()
+            .map(|i| (state.stats.interval_indices[i], state.stats.intervals[i])),
+        state.chart_max,
+    )
+}
+fn draw_plot(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    chart_max: f64,
+    plot: Option<PagePlot>,
+) {
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let Some(plot) = plot else {
         frame.render_widget(Paragraph::new("No recorded intervals").block(block), area);
         return;
     };
-    let color = Style::default().fg(Color::Cyan);
     let axis = Style::default().fg(Color::DarkGray);
+    // Do not connect samples across an omitted warm-up interval.
+    let contiguous = plot
+        .points
+        .windows(2)
+        .all(|pair| pair[1].0 - pair[0].0 == 1.0);
     let dataset = Dataset::default()
         .marker(Marker::Braille)
-        .graph_type(if plot.points.len() > 1 {
+        .graph_type(if contiguous && plot.points.len() > 1 {
             GraphType::Line
         } else {
             GraphType::Scatter
         })
-        .style(color)
+        .style(Style::default().fg(Color::Cyan))
         .data(&plot.points);
     let chart = Chart::new(vec![dataset])
         .block(block)
@@ -229,9 +243,18 @@ fn draw_chart(frame: &mut Frame<'_>, area: Rect, state: &State) {
             Axis::default()
                 .style(axis)
                 .bounds([0.0, 1.0])
-                .labels(["0".into(), metric(state.chart_max)]),
+                .labels(["0".into(), metric(chart_max)]),
         );
     frame.render_widget(chart, area);
+}
+fn draw_chart(frame: &mut Frame<'_>, area: Rect, state: &State) {
+    draw_plot(
+        frame,
+        area,
+        " Interval chart (page) | Mbps ",
+        state.chart_max,
+        page_plot(state),
+    );
 }
 fn draw(frame: &mut Frame<'_>, state: &State) {
     let area = frame.area();
@@ -377,31 +400,86 @@ fn draw_running(
     elapsed: Duration,
     stopping: bool,
     from_menu: bool,
+    mode: StreamMode,
+    samples: &[Sample],
 ) {
-    let lines = [
+    let highlight = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let mut lines = vec![
         Line::from("SPEEDRA / 2.0 LAB"),
         Line::from(format!("LOCAL LOOPBACK: 127.0.0.1:{port}")),
         Line::from(if stopping {
             "Cancelling / cleaning up"
         } else {
-            "Running iperf3 - awaiting final JSON"
+            match mode {
+                StreamMode::Probing => "Checking local iperf3 capabilities",
+                StreamMode::Classic => "Running iperf3 - awaiting final JSON",
+                StreamMode::Streaming => "Running iperf3 - actual interval events",
+            }
         }),
         Line::from(format!(
-            "Elapsed: {:.1} s (timeout: {} s)",
+            "Elapsed: {:.1} s (run timeout: {} s)",
             elapsed.as_secs_f64(),
             runner::RUN_TIMEOUT.as_secs()
         )),
-        Line::from("No live rate available with classic iperf3 JSON."),
-        Line::from(if from_menu {
-            "Esc: cancel/back | q/Ctrl-C: quit"
-        } else {
-            "q/Esc/Ctrl-C: cancel"
-        }),
     ];
-    frame.render_widget(
-        Paragraph::new(lines.to_vec()).block(Block::default().borders(Borders::ALL)),
-        frame.area(),
-    );
+    let chart_visible = !stopping
+        && mode == StreamMode::Streaming
+        && !samples.is_empty()
+        && frame.area().width >= 44
+        && frame.area().height >= 16;
+    if stopping {
+        lines.push(Line::from("No final result; waiting for cleanup."));
+    } else {
+        match mode {
+            StreamMode::Probing => lines.push(Line::from("No test connected yet.")),
+            StreamMode::Classic => lines.push(Line::from(
+                "No live rate available with classic iperf3 JSON.",
+            )),
+            StreamMode::Streaming => {
+                if let Some(last) = samples.last() {
+                    lines.push(Line::styled(
+                        format!(
+                            "Latest interval avg: #{} {} Mbps",
+                            last.index,
+                            metric(last.mbps)
+                        ),
+                        highlight,
+                    ));
+                    lines.push(Line::from(format!(
+                        "Measured intervals: {} | provisional",
+                        samples.len()
+                    )));
+                } else {
+                    lines.push(Line::from("Waiting for first actual interval event."));
+                }
+            }
+        }
+    }
+    lines.push(Line::from(if from_menu {
+        "Esc: cancel/back | q/Ctrl-C: quit"
+    } else {
+        "q/Esc/Ctrl-C: cancel"
+    }));
+    let block = Block::default().borders(Borders::ALL);
+    if chart_visible {
+        let [status, chart] =
+            Layout::vertical([Constraint::Length(9), Constraint::Min(0)]).areas(frame.area());
+        frame.render_widget(Paragraph::new(lines).block(block), status);
+        let max = samples.iter().map(|s| s.mbps).fold(0.0_f64, f64::max);
+        let chart_max = if max > 0.0 { max } else { 1.0 };
+        let latest = &samples[samples.len().saturating_sub(PER_PAGE)..];
+        draw_plot(
+            frame,
+            chart,
+            " Live intervals (last four) | Mbps ",
+            chart_max,
+            plot_samples(latest.iter().map(|s| (s.index, s.mbps)), chart_max),
+        );
+    } else {
+        frame.render_widget(Paragraph::new(lines).block(block), frame.area());
+    }
 }
 
 enum WorkOutcome {
@@ -435,7 +513,11 @@ fn run_worker(
     let started = Instant::now();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
-    let worker = thread::spawn(move || runner::run_loopback(port, &worker_cancel));
+    let progress = Arc::new(LiveProgress::default());
+    let worker_progress = Arc::clone(&progress);
+    let worker =
+        thread::spawn(move || runner::run_live_loopback(port, &worker_cancel, &worker_progress));
+    let mut samples = Vec::new();
     let mut navigation = None;
     let wait = (|| -> io::Result<()> {
         while !worker.is_finished() {
@@ -443,6 +525,7 @@ fn run_worker(
                 navigation = Some(Navigation::Quit);
                 cancel.store(true, Ordering::Release);
             }
+            let mode = progress.snapshot(&mut samples);
             terminal.draw(|frame| {
                 draw_running(
                     frame,
@@ -450,6 +533,8 @@ fn run_worker(
                     started.elapsed(),
                     cancel.load(Ordering::Acquire),
                     from_menu,
+                    mode,
+                    &samples,
                 )
             })?;
             if event::poll(Duration::from_millis(100))?
@@ -598,8 +683,18 @@ mod tests {
     #[test]
     fn running_and_live_results_have_distinct_truthful_provenance() {
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|frame| draw_running(frame, 5201, Duration::from_secs(1), false, false))
-            .unwrap();
+        t.draw(|frame| {
+            draw_running(
+                frame,
+                5201,
+                Duration::from_secs(1),
+                false,
+                false,
+                StreamMode::Classic,
+                &[],
+            )
+        })
+        .unwrap();
         let content: String = t
             .backend()
             .buffer()
@@ -712,6 +807,7 @@ mod tests {
         ] {
             let mut stats = state().stats;
             stats.intervals = samples.clone();
+            stats.interval_indices = (1..=samples.len()).collect();
             let s = State::new(stats, Source::Offline);
             assert!(s.chart_max.is_finite() && s.chart_max > 0.0);
             let rendered = render_state(&s, 120, 40);
@@ -802,5 +898,91 @@ mod tests {
             finish_work(Err(runner::RunError::Cancelled), Some(Navigation::Back)),
             WorkOutcome::Back
         ));
+    }
+    #[test]
+    fn streaming_draws_only_real_arrived_intervals_and_hides_cancelled_data() {
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| {
+            draw_running(
+                f,
+                5201,
+                Duration::from_secs(1),
+                false,
+                false,
+                StreamMode::Streaming,
+                &[],
+            )
+        })
+        .unwrap();
+        let initial = screen(&t);
+        assert!(initial.contains("Waiting for first actual interval event"));
+        assert!(!initial.contains("Latest interval avg"));
+        assert!(!has_chart_points(&initial));
+        let samples = [
+            Sample {
+                index: 2,
+                mbps: 0.0,
+            },
+            Sample {
+                index: 4,
+                mbps: 2.5,
+            },
+        ];
+        t.draw(|f| {
+            draw_running(
+                f,
+                5201,
+                Duration::from_secs(1),
+                false,
+                false,
+                StreamMode::Streaming,
+                &samples[..1],
+            )
+        })
+        .unwrap();
+        let zero = screen(&t);
+        assert!(zero.contains("Latest interval avg: #2 0.00 Mbps"));
+        assert!(has_chart_points(&zero));
+        assert!(!zero.contains("Throughput"));
+        t.draw(|f| {
+            draw_running(
+                f,
+                5201,
+                Duration::from_secs(2),
+                false,
+                true,
+                StreamMode::Streaming,
+                &samples,
+            )
+        })
+        .unwrap();
+        let live = screen(&t);
+        assert!(live.contains("Latest interval avg: #4 2.50 Mbps"));
+        assert!(live.contains("Live intervals"));
+        assert!(has_chart_points(&live));
+        t.draw(|f| {
+            draw_running(
+                f,
+                5201,
+                Duration::from_secs(2),
+                true,
+                true,
+                StreamMode::Streaming,
+                &samples,
+            )
+        })
+        .unwrap();
+        let cancelled = screen(&t);
+        assert!(cancelled.contains("No final result"));
+        assert!(!cancelled.contains("Latest interval avg"));
+        assert!(!has_chart_points(&cancelled));
+        let mut stats = state().stats;
+        stats.intervals = vec![0.0, 2.5];
+        stats.interval_indices = vec![2, 4];
+        let final_state = State::new(stats, Source::Loopback(5201));
+        let rendered = render_state(&final_state, 80, 24);
+        assert!(rendered.contains("#2  0.00 Mbps"));
+        assert!(rendered.contains("#4  2.50 Mbps"));
+        assert!(!rendered.contains("#1  0.00 Mbps"));
     }
 }

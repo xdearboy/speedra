@@ -1,14 +1,22 @@
 //! A bounded, explicit IPv4 loopback-only process adapter. No shell, DNS or public targets.
-use crate::parser::{self, Stats};
+use crate::{
+    parser::{self, Stats},
+    stream::{DecodeError, Sample, StreamDecoder},
+};
 use std::{
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     process::{ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::{Child, Command},
+    process::{Child, ChildStdout, Command},
     time::{self, Instant},
 };
 
@@ -25,6 +33,7 @@ pub enum RunError {
     Cancelled,
     Exit(ExitStatus, String),
     Parse(parser::ParseError),
+    Stream(String),
     Cleanup(io::Error),
 }
 impl fmt::Display for RunError {
@@ -43,19 +52,66 @@ impl fmt::Display for RunError {
             }
             Self::Exit(status, detail) => write!(out, "iperf3 failed: {status}; {detail}"),
             Self::Parse(err) => write!(out, "iperf3 returned unusable JSON: {err}"),
+            Self::Stream(err) => write!(out, "iperf3 stream failed: {err}"),
             Self::Cleanup(err) => write!(out, "Could not confirm iperf3 cleanup: {err}"),
         }
     }
 }
 impl std::error::Error for RunError {}
 
-struct Captured {
+struct Captured<T = Vec<u8>> {
     status: ExitStatus,
-    stdout: Vec<u8>,
+    stdout: T,
     stderr: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamMode {
+    #[default]
+    Probing,
+    Classic,
+    Streaming,
+}
+
+#[derive(Default)]
+pub struct LiveProgress {
+    mode: AtomicU8,
+    samples: Mutex<Vec<Sample>>,
+}
+impl LiveProgress {
+    fn set_mode(&self, mode: StreamMode) {
+        self.mode.store(
+            match mode {
+                StreamMode::Probing => 0,
+                StreamMode::Classic => 1,
+                StreamMode::Streaming => 2,
+            },
+            Ordering::Release,
+        );
+    }
+    fn publish(&self, samples: &[Sample]) {
+        // Coalesced bounded snapshot, never block the worker on an unresponsive UI.
+        if let Ok(mut snapshot) = self.samples.try_lock() {
+            snapshot.clear();
+            snapshot.extend_from_slice(samples);
+        }
+    }
+    pub fn snapshot(&self, previous: &mut Vec<Sample>) -> StreamMode {
+        if let Ok(snapshot) = self.samples.try_lock() {
+            previous.clone_from(&snapshot);
+        }
+        match self.mode.load(Ordering::Acquire) {
+            1 => StreamMode::Classic,
+            2 => StreamMode::Streaming,
+            _ => StreamMode::Probing,
+        }
+    }
+}
+
 fn command(port: u16) -> Command {
+    command_mode(port, false)
+}
+fn command_mode(port: u16, streaming: bool) -> Command {
     let mut cmd = Command::new("iperf3");
     // Fixed literal target, one TCP stream, two seconds at a requested 10 Mbit/s.
     // No caller-supplied host, flags, executable path or shell interpretation.
@@ -70,8 +126,12 @@ fn command(port: u16) -> Command {
         "1",
         "-b",
         "10M",
-        "-J",
     ]);
+    if streaming {
+        cmd.args(["--json-stream", "--forceflush"]);
+    } else {
+        cmd.arg("-J");
+    }
     cmd
 }
 
@@ -114,12 +174,29 @@ async fn terminate(child: &mut Child) -> io::Result<()> {
 }
 
 async fn capture(
-    mut cmd: Command,
+    cmd: Command,
     cancel: &AtomicBool,
     timeout: Duration,
     out_limit: usize,
     err_limit: usize,
 ) -> Result<Captured, RunError> {
+    capture_with(cmd, cancel, timeout, err_limit, |stdout| {
+        read_bounded(stdout, out_limit, "stdout")
+    })
+    .await
+}
+
+async fn capture_with<T, F, Fut>(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    err_limit: usize,
+    read_stdout: F,
+) -> Result<Captured<T>, RunError>
+where
+    F: FnOnce(ChildStdout) -> Fut,
+    Fut: Future<Output = Result<T, RunError>>,
+{
     if cancel.load(Ordering::Acquire) {
         return Err(RunError::Cancelled);
     }
@@ -143,7 +220,7 @@ async fn capture(
         let complete = async {
             let (status, stdout, stderr) = tokio::try_join!(
                 async { child.wait().await.map_err(RunError::Io) },
-                read_bounded(stdout, out_limit, "stdout"),
+                read_stdout(stdout),
                 read_bounded(stderr, err_limit, "stderr"),
             )?;
             Ok(Captured {
@@ -214,6 +291,119 @@ fn parse_output(captured: Captured) -> Result<Stats, RunError> {
         return Err(RunError::Exit(captured.status, failure_detail(&captured)));
     }
     parser::parse(&captured.stdout).map_err(RunError::Parse)
+}
+
+fn supports_stream(help: &[u8]) -> bool {
+    let Ok(help) = std::str::from_utf8(help) else {
+        return false;
+    };
+    let has = |option| help.split_ascii_whitespace().any(|token| token == option);
+    has("--json-stream") && has("--forceflush")
+}
+
+fn stream_error(err: DecodeError) -> RunError {
+    match err {
+        DecodeError::Iperf(detail) => {
+            RunError::Stream(format!("JSON error: {}", safe_detail(&detail)))
+        }
+        other => RunError::Stream(safe_detail(&other.to_string())),
+    }
+}
+
+async fn read_stream(
+    mut reader: impl AsyncRead + Unpin,
+    progress: &LiveProgress,
+    cancel: &AtomicBool,
+) -> Result<StreamDecoder, RunError> {
+    let mut decoder = StreamDecoder::default();
+    let mut buffer = [0; 8192];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(RunError::Cancelled);
+        }
+        let count = reader.read(&mut buffer).await.map_err(RunError::Io)?;
+        if count == 0 {
+            return Ok(decoder);
+        }
+        decoder
+            .push(&buffer[..count], |samples| {
+                if !cancel.load(Ordering::Acquire) {
+                    progress.publish(samples);
+                }
+            })
+            .map_err(stream_error)?;
+    }
+}
+
+fn finalize_stream(captured: Captured<StreamDecoder>) -> Result<Stats, RunError> {
+    if !captured.status.success() {
+        let detail = safe_detail(&String::from_utf8_lossy(&captured.stderr));
+        return Err(RunError::Exit(
+            captured.status,
+            if detail.is_empty() {
+                detail
+            } else {
+                format!("stderr: {detail}")
+            },
+        ));
+    }
+    captured.stdout.finish().map_err(stream_error)
+}
+
+// Interactive mode checks only local executable help before starting exactly
+// one connection. If either option is absent, use classic JSON final-only.
+// No automatic retry after a failed stream.
+pub fn run_live_loopback(
+    port: u16,
+    cancel: &AtomicBool,
+    progress: &LiveProgress,
+) -> Result<Stats, RunError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(RunError::Io)?;
+    let result = rt.block_on(async {
+        let mut probe = Command::new("iperf3");
+        probe.arg("--help");
+        let probe = capture(
+            probe,
+            cancel,
+            Duration::from_secs(2),
+            128 * 1024,
+            STDERR_LIMIT,
+        )
+        .await?;
+        if !probe.status.success() {
+            return Err(RunError::Exit(probe.status, failure_detail(&probe)));
+        }
+        if supports_stream(&probe.stdout) {
+            progress.set_mode(StreamMode::Streaming);
+            let captured = capture_with(
+                command_mode(port, true),
+                cancel,
+                RUN_TIMEOUT,
+                STDERR_LIMIT,
+                |reader| read_stream(reader, progress, cancel),
+            )
+            .await?;
+            finalize_stream(captured)
+        } else {
+            progress.set_mode(StreamMode::Classic);
+            capture(
+                command(port),
+                cancel,
+                RUN_TIMEOUT,
+                STDOUT_LIMIT,
+                STDERR_LIMIT,
+            )
+            .await
+            .and_then(parse_output)
+        }
+    })?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(RunError::Cancelled);
+    }
+    Ok(result)
 }
 
 pub fn run_loopback(port: u16, cancel: &AtomicBool) -> Result<Stats, RunError> {
@@ -507,5 +697,79 @@ mod tests {
         }
         fallback.stderr.clear();
         assert!(failure_detail(&fallback).is_empty());
+    }
+    #[test]
+    fn help_probe_selects_streaming_only_for_both_exact_options() {
+        assert!(supports_stream(
+            b"  --json-stream  NDJSON\n  --forceflush  flush"
+        ));
+        assert!(!supports_stream(b"--json-stream-full-output --forceflush"));
+        assert!(!supports_stream(b"--json-stream"));
+        assert!(!supports_stream(b"--forceflush -J"));
+        assert!(!supports_stream(b"\xff --json-stream --forceflush"));
+        let cmd = command_mode(5201, true);
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "-c",
+                "127.0.0.1",
+                "-p",
+                "5201",
+                "-t",
+                "2",
+                "-P",
+                "1",
+                "-b",
+                "10M",
+                "--json-stream",
+                "--forceflush"
+            ]
+        );
+    }
+    #[test]
+    fn staged_reader_publishes_only_real_interval_before_final_end() {
+        use tokio::io::AsyncWriteExt;
+        let progress = LiveProgress::default();
+        let cancel = AtomicBool::new(false);
+        let rt = rt();
+        rt.block_on(async {
+            let (mut writer,reader)=tokio::io::duplex(8192);
+            let staged=async {
+                writer.write_all(b"{\"event\":\"start\",\"data\":{}}\n").await.unwrap();
+                time::sleep(Duration::from_millis(30)).await;
+                let mut samples=Vec::new();progress.snapshot(&mut samples);assert!(samples.is_empty());
+                writer.write_all(b"{\"event\":\"interval\",\"data\":{\"sum\":{\"bits_per_second\":0}}}\n").await.unwrap();
+                time::sleep(Duration::from_millis(50)).await;
+                progress.snapshot(&mut samples);assert_eq!(samples,vec![Sample{index:1,mbps:0.0}]);
+                writer.write_all(b"{\"event\":\"end\",\"data\":{\"sum_sent\":{\"bits_per_second\":0,\"bytes\":0,\"seconds\":1}}}\n").await.unwrap();
+                writer.shutdown().await.unwrap();
+            };
+            let (decoder,())=tokio::join!(read_stream(reader,&progress,&cancel),staged);
+            let stats=decoder.unwrap().finish().unwrap();assert_eq!(stats.intervals,vec![0.0]);
+        });
+    }
+    #[test]
+    fn valid_stream_end_with_nonzero_exit_is_not_success() {
+        let cancel = AtomicBool::new(false);
+        let runtime = rt();
+        let failure = runtime
+            .block_on(capture(
+                fake("fail"),
+                &cancel,
+                Duration::from_secs(3),
+                1024,
+                1024,
+            ))
+            .unwrap();
+        let mut decoder = StreamDecoder::default();
+        decoder.push(b"{\"event\":\"start\",\"data\":{}}\n{\"event\":\"end\",\"data\":{\"sum_sent\":{\"bits_per_second\":0,\"bytes\":0,\"seconds\":1}}}\n",|_|{}).unwrap();
+        assert!(matches!(
+            finalize_stream(Captured {
+                status: failure.status,
+                stdout: decoder,
+                stderr: failure.stderr
+            }),
+            Err(RunError::Exit(_, _))
+        ));
     }
 }

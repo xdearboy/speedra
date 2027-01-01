@@ -73,11 +73,14 @@ def terminal(port, cancel):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     os.set_blocking(fd, False)
     out, sent, status = b"", False, None
+    saw_live_sample = False
     try:
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             if select.select([fd], [], [], 0.1)[0]:
                 out += drain(fd)
+            if not saw_live_sample and b"Latest" in out and b"Throughput" not in out and any("\u2801" <= ch <= "\u28ff" for ch in out.decode("utf-8", errors="ignore")):
+                saw_live_sample = True
             if not sent and cancel and b"Running" in out and b"iperf3" in out:
                 time.sleep(0.3)
                 os.write(fd, b"q")
@@ -98,6 +101,10 @@ def terminal(port, cancel):
             assert b"Throughput" not in out, "cancelled test published a result"
         else:
             assert status == 0, repr(out[-1500:])
+            # iperf3 3.18 has both capabilities; older versions are final-only.
+            help_text = subprocess.run(["iperf3", "--help"], capture_output=True, timeout=3).stdout.split()
+            if b"--json-stream" in help_text and b"--forceflush" in help_text:
+                assert saw_live_sample, "real interval/chart was not rendered before final result"
     finally:
         if status is None:
             os.kill(pid, signal.SIGKILL)

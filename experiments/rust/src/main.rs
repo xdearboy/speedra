@@ -1,6 +1,7 @@
 mod menu;
 mod parser;
 mod runner;
+mod stream;
 mod ui;
 use std::{
     env,
