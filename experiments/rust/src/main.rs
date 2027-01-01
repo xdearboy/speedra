@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    io::{self, IsTerminal, Read},
+    io::{self, IsTerminal, Read, Write},
     path::Path,
     process::ExitCode,
 };
@@ -47,14 +47,25 @@ fn load_fixture(path: &Path) -> Result<parser::Stats, Box<dyn std::error::Error>
     }
     Ok(parser::parse(&bytes)?)
 }
+// A downstream consumer may intentionally stop reading (e.g. `head`).
+fn write_output(mut output: impl Write, text: &str) -> io::Result<()> {
+    match output
+        .write_all(text.as_bytes())
+        .and_then(|_| output.flush())
+    {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     match parse_cli(args)? {
-        Mode::Help => println!("{USAGE}"),
-        Mode::Version => println!("{VERSION}"),
+        Mode::Help => write_output(io::stdout().lock(), &format!("{USAGE}\n"))?,
+        Mode::Version => write_output(io::stdout().lock(), &format!("{VERSION}\n"))?,
         Mode::Fixture { path, plain } => {
             let stats = load_fixture(Path::new(&path))?;
             if plain {
-                print!("{}", stats.summary());
+                write_output(io::stdout().lock(), &stats.summary())?;
             } else {
                 if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                     return Err(
@@ -79,6 +90,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closed_output_is_not_a_panic_but_other_io_errors_propagate() {
+        struct BadWriter(io::ErrorKind);
+        impl Write for BadWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_output(BadWriter(io::ErrorKind::BrokenPipe), "example").is_ok());
+        assert_eq!(
+            write_output(BadWriter(io::ErrorKind::PermissionDenied), "example")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
     #[test]
     fn commands_are_strict() {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();

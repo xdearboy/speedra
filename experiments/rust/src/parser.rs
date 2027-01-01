@@ -2,12 +2,17 @@ use serde::Deserialize;
 use std::{error::Error, fmt};
 #[derive(Debug)]
 pub enum ParseError {
+    Utf8(std::str::Utf8Error),
     Json(serde_json::Error),
     Invalid(&'static str),
 }
 impl fmt::Display for ParseError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Utf8(err) => write!(
+                out,
+                "Invalid iperf3 JSON fixture: fixture must be UTF-8 ({err})"
+            ),
             Self::Json(err) => write!(out, "Invalid iperf3 JSON fixture: {err}"),
             Self::Invalid(field) => write!(out, "Invalid iperf3 JSON fixture: {field}"),
         }
@@ -94,7 +99,9 @@ fn rate(bps: f64) -> Result<f64, ParseError> {
     }
 }
 pub fn parse(input: &[u8]) -> Result<Stats, ParseError> {
-    let raw: Raw = serde_json::from_slice(input)?;
+    // Validate the entire input, including unknown fields that Serde may skip.
+    let input = std::str::from_utf8(input).map_err(ParseError::Utf8)?;
+    let raw: Raw = serde_json::from_str(input)?;
     let sent = raw.end.sum_sent;
     if !sent.seconds.is_finite() || sent.seconds < 0.0 {
         return Err(ParseError::Invalid(
@@ -151,6 +158,25 @@ mod tests {
     fn receiver_rtt_fallback() {
         let s=parse(br#"{"end":{"sum_sent":{"bits_per_second":0,"bytes":0,"seconds":0},"streams":[{"sender":{},"receiver":{"mean_rtt":1234}}]},"intervals":[]}"#).unwrap();
         assert_eq!(s.rtt_ms, Some(1.234));
+    }
+    #[test]
+    fn sender_zero_rtt_remains_unavailable_for_v1_parity() {
+        let stats = parse(br#"{"end":{"sum_sent":{"bits_per_second":0,"bytes":0,"seconds":0},"streams":[{"sender":{"mean_rtt":0},"receiver":{"mean_rtt":1234}}]},"intervals":[]}"#).unwrap();
+        assert_eq!(stats.rtt_ms, None);
+    }
+    #[test]
+    fn validates_utf8_even_in_unknown_fields() {
+        let with_note = |note: &[u8]| {
+            let mut input = b"{\"unknown\":\"".to_vec();
+            input.extend_from_slice(note);
+            input.extend_from_slice(br#"","end":{"sum_sent":{"bits_per_second":0,"bytes":0,"seconds":0}},"intervals":[]}"#);
+            input
+        };
+        assert!(parse(&with_note("café".as_bytes())).is_ok());
+        assert!(matches!(
+            parse(&with_note(&[0xff])),
+            Err(ParseError::Utf8(_))
+        ));
     }
     #[test]
     fn rejects_bad_missing_negative_and_malformed_interval() {

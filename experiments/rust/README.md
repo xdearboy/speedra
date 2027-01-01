@@ -34,12 +34,15 @@ retransmits and the original interval order. Use arrows to page and `q`,
 output. Fixtures must be regular files containing UTF-8 iperf3 JSON, bounded
 at 4 MiB. The example is clearly marked as synthetic, not a live benchmark.
 Malformed interval rows are rejected rather than skipped; rates of zero are
-valid. RTT is converted from microseconds to milliseconds.
+valid. RTT is converted from microseconds to milliseconds. For parity with v1,
+a present sender RTT takes precedence over receiver RTT, while nonpositive
+RTT is unavailable (so a present zero sender RTT still displays n/a).
 
 ## Validation and limitations
 
 Parser tests cover fractional/zero bandwidth, optional RTT/receiver fallback,
-invalid and missing fields, malformed interval rows and trailing data. The
+invalid and missing fields, malformed interval rows, trailing data and invalid
+UTF-8 even in unknown fields. The
 Ratatui TestBackend exercises original interval numbering and pagination;
 PTY smoke exercises actual routing, exit and alternate-screen restoration.
 

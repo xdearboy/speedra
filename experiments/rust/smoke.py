@@ -80,12 +80,23 @@ assert plain.returncode == 0
 assert b"118.00 Mbps" in plain.stdout and b"12.75 ms" in plain.stdout
 assert run(*command[1:]).returncode != 0
 assert run("--unknown").returncode != 0
+# An intentionally closed downstream stdout reader should exit normally.
+read_fd, write_fd = os.pipe()
+os.close(read_fd)
+try:
+    closed_pipe = subprocess.run([*command, "--plain"], stdout=write_fd, stderr=subprocess.PIPE, timeout=5)
+    assert closed_pipe.returncode == 0, closed_pipe.stderr
+finally:
+    os.close(write_fd)
 with tempfile.TemporaryDirectory() as tmp:
     invalid = Path(tmp) / "bad.json"
     invalid.write_bytes(b"{")
     assert run("--fixture", str(invalid), "--plain").returncode != 0
     invalid.write_bytes(b"\xff")
     assert run("--fixture", str(invalid), "--plain").returncode != 0
+    invalid.write_bytes(b'{"unknown":"\xff",' + Path("fixtures/offline.json").read_bytes()[1:])
+    invalid_utf8 = run("--fixture", str(invalid), "--plain")
+    assert invalid_utf8.returncode != 0 and b"UTF-8" in invalid_utf8.stderr
     malformed = json.loads(Path("fixtures/offline.json").read_text())
     malformed["intervals"].insert(1, {})
     invalid.write_text(json.dumps(malformed))
