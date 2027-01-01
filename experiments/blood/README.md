@@ -8,7 +8,8 @@ JSON results and never performs a network test or calls an external service.
 ## Build and run
 
 Use the official [Blood 0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30),
-Clang 16+ and a supported Linux/macOS host. Verify the official downloaded archive
+a supported Linux/macOS host, and Clang 16+ on x86-64 or Clang 18+
+on non-Windows arm64 (Apple Clang 17+ on macOS arm64). Verify the official downloaded archive
 against its `SHA256SUMS.txt` before installing. Blood is pre-alpha; pin the exact
 compiler (0.0.30) and resolved package lock. Linux x86-64 requires x86-64-v3/AVX2 on
 this Blood release; macOS targets Apple Silicon, macOS 15+. Windows remains
@@ -45,7 +46,7 @@ and clearly labelled offline; no address is displayed or contacted.
 ## Acceptance checks
 
 - Fractional and zero throughput; Mbps conversion, optional RTT (including receiver fallback), bytes, seconds, and retransmits.
-- Invalid JSON, missing required data and invalid interval structure fail instead of reporting a false zero.
+- Invalid JSON, missing required data and invalid interval rows fail rather than being silently omitted or reporting a false zero. Valid interval order and zero values are preserved.
 - Headless TUI state and pagination; native CLI status, malformed fixtures, file size bound, real pseudo-terminal rendering and restoration on `q`/Ctrl-C (Python 3 smoke tests).
 
 ## Scope and next decisions

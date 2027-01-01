@@ -51,13 +51,11 @@ fn parse_result(text: str) -> Option<Stats> {
     let intervals: Vec<f64> = []
     let it = items.elems()
     while it.next(items) is .Some(item) {
-        if item.get("sum") is .Some(sum) {
-            if sum.get("bits_per_second") is .Some(val) {
-                if val.as_f64() is .Some(bps) {
-                    if rate(bps) is .Some(m) { intervals.push(m) }
-                }
-            }
-        }
+        let .Some(sum) = item.get("sum") else { return .None }
+        let .Some(val) = sum.get("bits_per_second") else { return .None }
+        let .Some(bps) = val.as_f64() else { return .None }
+        let .Some(m) = rate(bps) else { return .None }
+        intervals.push(m)
     }
     .Some(Stats { mbps, bytes, seconds, rtt_ms: get_rtt(end), retransmits, intervals })
 }
@@ -238,4 +236,14 @@ test "pages advance only when intervals remain" {
     assert state.page == 1
     update(mut state, .Previous)
     assert state.page == 0
+}
+
+
+test "malformed interval rows are rejected rather than skipped" {
+    assert parse_result(DEMO.replace("1500000.5", "null")).is_none()
+    assert parse_result(DEMO.replace("1500000.5", "-1")).is_none()
+    assert parse_result(DEMO.replace("{\"sum\":{\"bits_per_second\":1500000.5}}", "{}, {\"sum\":{\"bits_per_second\":1500000.5}}")).is_none()
+    let .Some(s) = parse_result(DEMO.replace("1500000.5", "0")) else { assert false; return }
+    assert s.intervals.len() == 1
+    assert s.intervals[0] == 0.0
 }
