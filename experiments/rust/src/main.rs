@@ -1,5 +1,6 @@
 mod menu;
 mod parser;
+mod profiles;
 mod runner;
 mod stream;
 mod ui;
@@ -18,9 +19,10 @@ use std::{
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain]\n       speedra-rust --help | --version\nInteractive selection needs a TTY. No network traffic until explicit start.";
+const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain]\n       speedra-rust --help | --version\nProfiles: --profiles [--profile-file FILE] list|save|select|import-preview|import-apply.\nInteractive selection needs a TTY. No network traffic until explicit start.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
+    Profiles(profiles::Command),
     Interactive,
     Help,
     Version,
@@ -40,6 +42,7 @@ enum Mode {
 }
 fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
     match args {
+        [flag, rest @ ..] if flag == "--profiles" => Ok(Mode::Profiles(profiles::parse(rest)?)),
         [] => Ok(Mode::Interactive),
         [flag] if flag == "--interactive" => Ok(Mode::Interactive),
         [flag] if flag == "--help" => Ok(Mode::Help),
@@ -129,6 +132,7 @@ fn write_output(mut output: impl Write, text: &str) -> io::Result<()> {
 
 fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     match parse_cli(args)? {
+        Mode::Profiles(cmd) => write_output(io::stdout().lock(), &profiles::run(cmd)?)?,
         Mode::Interactive => {
             require_tty()?;
             ui::interactive(signal_flag()?)?;

@@ -156,6 +156,63 @@ servers (Python 3 on Linux/macOS, iperf3 installed):
 python3 loopback_smoke.py      # includes menu cancel/repeat, dual/partial and dual PTY
 ```
 
+## Local profile persistence (CLI only)
+
+Profiles are maintained independently of v1 and the interactive menu. No
+profile operation launches iperf3, opens a connection, does DNS, or
+automatically starts any test. Select prints a local port for a separate,
+explicit `--loopback` command, and does not change application state.
+
+```sh
+./target/release/speedra-rust --profiles list
+./target/release/speedra-rust --profiles save 5201 "My own local server"
+./target/release/speedra-rust --profiles select 5201
+./target/release/speedra-rust --profiles import-preview /path/to/old/servers.json
+./target/release/speedra-rust --profiles import-apply /path/to/old/servers.json
+# Explicit alternate file, useful for isolated testing:
+./target/release/speedra-rust --profiles --profile-file /tmp/speedra-test/profiles.json list
+python3 profiles_smoke.py
+```
+
+Default paths are separate Rust-owned `speedra-rust/profiles.json` under:
+
+- Linux: absolute, nonempty `XDG_CONFIG_HOME`, otherwise `$HOME/.config`.
+- macOS: absolute `$HOME/Library/Application Support`.
+- Windows: absolute `LOCALAPPDATA`, otherwise
+  `USERPROFILE/AppData/Local`.
+
+Missing/relative bases are not treated as the current directory; use an
+explicit file if no valid base exists. The schema is
+`{"version":1,"profiles":[{"port":5201,"name":"My local server"}]}`.
+The host is *always* implicit literal 127.0.0.1. Ports must be numeric
+1–65535; names are 1–64 non-whitespace-only plain characters (max 256 UTF-8
+bytes, no surrounding whitespace, control or bidi characters). At most 64
+records and 128 KiB per JSON file are accepted. Saving an existing port
+updates the name in place; new ports append. A corrupt, oversized, future
+schema, nonregular or symlinked file is an error, never an empty store to
+overwrite. Missing file reads return empty and do not create files or folders.
+
+Only explicit save/import-apply can write. The writer holds a separate
+create-new lock file (sidecar suffix `.lock`) across the transaction,
+validates existing bytes, then uses a secure same-parent named temporary
+file (0600 on Unix) and flush/sync before atomic replacement. Ordinary
+concurrent edits are checked again before replacement; cooperating writers
+are excluded by the lock. A stale lock after a crash must be inspected and
+removed manually when no writer is active. Atomic replacement assumes local
+filesystem semantics; parent-directory durability after sudden power loss,
+hostile local processes racing path changes, ancestor symlink attacks, and
+native macOS/Windows locking/rename behavior have not been independently
+tested. These are profiles, not secrets.
+
+Import reads only the explicit v1 file with a `servers` array. The source
+is never written, renamed, or probed. Only rows with exact literal
+`ip: "127.0.0.1"`, integer port and valid name can be added. DNS names,
+other hosts, and malformed records are counted as skipped without listing
+them. The first valid new port wins; existing ports and names are preserved;
+duplicates and capacity skips are counted. Preview is read-only and apply
+runs only when explicitly selected. Old external-server configuration is
+deliberately not imported into this local-only experiment.
+
 ## Validation and limitations
 
 Parser tests cover fractional/zero bandwidth, optional RTT/receiver fallback,
@@ -173,8 +230,8 @@ ordering, finite rates, omitted indices, stream/line/sample caps, nonzero exits
 and error events. A staged fake executable smoke checks a zero interval chart
 before final results, cancellation, errors and pre-probed classic fallback.
 
-The experiment does not yet include a server selector or registry, geolocation,
-configuration, install tooling, external
+The experiment does not yet include a interactive profile selection, external server registry, geolocation,
+install tooling, external
 measurements, release or deployments. Only Linux x86-64 with iperf3 3.18 was
 exercised for the live local path. Do not compare this small prototype's startup or binary size with the
 feature-complete original as if they were equivalent applications.
