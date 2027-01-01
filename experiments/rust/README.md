@@ -28,6 +28,7 @@ cargo build --locked --release
 ./target/release/speedra-rust --interactive
 ./target/release/speedra-rust --fixture fixtures/offline.json
 ./target/release/speedra-rust --fixture fixtures/offline.json --plain
+./target/release/speedra-rust --fixture fixtures/offline.json --json
 python3 smoke.py
 python3 menu_smoke.py
 python3 streaming_smoke.py
@@ -65,12 +66,84 @@ terminals have a side-by-side layout, tall/narrow windows stack results and char
 and small terminals use the compact textual list. Resizing preserves the page.
 The result chart uses final recorded samples; it is not simulated data.
 Interactive loopback can also show an actual interval chart during the test.
-It requires a TTY, or use `--plain` for redirected output. Fixtures must be regular files containing UTF-8 iperf3 JSON, bounded
+It requires a TTY, or use `--plain` / `--json` for redirected output. Fixtures must be regular files containing UTF-8 iperf3 JSON, bounded
 at 4 MiB. The example is clearly marked as synthetic, not a live benchmark.
 Malformed interval rows are rejected rather than skipped; rates of zero are
 valid. RTT is converted from microseconds to milliseconds. For parity with v1,
 a present sender RTT takes precedence over receiver RTT, while nonpositive
 RTT is unavailable (so a present zero sender RTT still displays n/a).
+
+## Machine-readable results
+
+Use `--json` as an explicit alternative to `--plain` for an offline fixture or
+an existing explicit local loopback test. It does not open a TUI, create files,
+read profiles, or retain history. The flags are mutually exclusive.
+
+```sh
+./target/release/speedra-rust --fixture fixtures/offline.json --json
+# With your own persistent, IPv4-loopback-bound iperf3 server (see below):
+./target/release/speedra-rust --loopback 5201 --both --json
+```
+
+A recognized JSON-mode invocation writes one newline-terminated JSON object
+with schema version 1 to stdout; diagnostic messages go to stderr. For
+example, an illustrative **offline recording**, not a live benchmark:
+
+```json
+{
+  "schema_version": 1,
+  "source": "offline_fixture",
+  "scope": "recording",
+  "status": "complete",
+  "legs": [
+    {
+      "direction": "unspecified",
+      "status": "complete",
+      "measurement": {
+        "sender_throughput_mbps": 0.0,
+        "bytes": 0,
+        "duration_seconds": 0.0,
+        "rtt_ms": null,
+        "retransmits": 0,
+        "client_intervals": [{"ordinal": 1, "average_mbps": 0.0}]
+      },
+      "error_kind": null
+    }
+  ]
+}
+```
+
+- `source` is `offline_fixture` (scope `recording`) or `live_loopback`
+  (scope `local_only`, never an Internet speed). A fixture without reverse
+  metadata has `direction: "unspecified"`. The two explicit live directions
+  are `download` and `upload`; Both always reports them in that order.
+- A complete leg contains the actual sender throughput in decimal Mbps
+  (bits/s divided by 1,000,000), bytes, duration in seconds, RTT in ms if
+  available, retransmit count if supplied, and actual client interval
+  averages with their original one-based ordinals. Missing optional metrics
+  are JSON null; numeric zero is preserved (nonpositive RTT remains unavailable
+  under the shared parser's v1-compatible semantics). No averaging across legs,
+  extrapolated metrics, or fabricated intervals.
+- Overall `status` is `complete`, `partial`, `failed` or `cancelled`. Each
+  leg is `complete`, `incomplete` (requested but no confirmed result), or
+  `not_started`. Incomplete or unstarted legs have `measurement: null`.
+  Both preserves an already confirmed Download result if Upload is unsuccessful;
+  overall status is then `partial` even if the second leg was cancelled.
+  If Download fails, Upload is marked not started. No raw provisional samples
+  are included.
+- `error_kind` is null for complete/unstarted legs and a categorical error
+  for incomplete ones (one of `invalid_fixture`, `fixture_read`,
+  `signal_setup`, `process_io`, `process_spawn`, `output_limit`, `timeout`,
+  `cancelled`, `process_exit`, `invalid_result`, `invalid_stream`, `cleanup`).
+  Raw iperf3 error strings/JSON, endpoints, profile names and source paths
+  are not exported.
+- Exit 0 means complete; exit 2 means partial, failed or cancelled. Invalid
+  CLI syntax has no JSON stdout and exits 2 with diagnostics. A missing,
+  unreadable, unsupported or oversized fixture returns a structured
+  `fixture_read` error, and malformed recording JSON returns
+  `invalid_fixture`. These are still recording scope, not a live test.
+  Signal setup or process errors use the categorical schema. A closed stdout
+  pipe does not panic; other I/O failures remain errors.
 
 ## Explicit local loopback mode
 
@@ -93,7 +166,7 @@ Then, from `experiments/rust`, run a local test:
 ```
 
 This mode accepts only a port (1–65535), optional explicit
-`--upload` / `--download` / `--both`, and `--plain`, always uses the literal target
+`--upload` / `--download` / `--both`, and `--plain` or `--json`, always uses the literal target
 `127.0.0.1`, and requests a single TCP stream for two seconds at 10 Mbit/s.
 It invokes a trusted iperf3 executable from PATH directly without a shell or
 arbitrary arguments. That rate is a requested pacing limit, not a measured
@@ -135,8 +208,8 @@ is retried and no speed is estimated. During streaming, only actual complete
 interval events update the latest interval average and last-four chart, with
 original ordinal and observed zero-to-max Mbps labels. Omitted warm-up samples
 are excluded and retain ordinal gaps. At completion a successful, fully
-drained and validated end event becomes the final result. Classic and `--plain`
-still use final JSON; successful final results are labeled **LIVE LOOPBACK**.
+drained and validated end event becomes the final result. Classic, `--plain` and `--json`
+still use final iperf3 JSON; successful final results are labeled **LIVE LOOPBACK**.
 The local capability probe has its own 2-second timeout before the 8-second run.
 `q`, `Esc` or Ctrl-C cancel the live TUI; Ctrl-C cancels plain mode. The
 adapter drains stdout and stderr concurrently (4 MiB / 64 KiB limits), kills

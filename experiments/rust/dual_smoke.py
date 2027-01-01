@@ -1,4 +1,5 @@
 """Sequential dual regression: fake executable and optional own loopback only."""
+import json
 import os
 import pathlib
 import signal
@@ -45,11 +46,11 @@ with tempfile.TemporaryDirectory() as temp:
     executable.chmod(0o700)
     log = root / "log"
 
-    def run(mode, flags):
+    def run(mode, flags, output_flag="--plain"):
         log.unlink(missing_ok=True)
         env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}",
                    DUAL_LOG=str(log), DUAL_FIXTURE=fixture, DUAL_MODE=mode)
-        proc = subprocess.Popen([binary, "--loopback", "5201", *flags, "--plain"],
+        proc = subprocess.Popen([binary, "--loopback", "5201", *flags, output_flag],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         try:
             if mode.startswith("cancel_"):
@@ -87,4 +88,46 @@ with tempfile.TemporaryDirectory() as temp:
         else:
             assert order == ["download", "upload"] and b"Status: Partial" in out
             assert b"Download: Complete" in out and b"Upload: Incomplete" in out
-print("dual fake process smoke: order, reap, partial/cancel, explicit single default PASS")
+    # Same actual CLI and fake process, but machine mode must produce one object only.
+    for flags, directions in [([], ["upload"]), (["--download"], ["download"]),
+                              (["--both"], ["download", "upload"])]:
+        code, out, err, order = run("success", flags, "--json")
+        report = json.loads(out)
+        assert code == 0 and err == b"" and order == directions
+        assert report["schema_version"] == 1 and report["source"] == "live_loopback"
+        assert report["scope"] == "local_only" and report["status"] == "complete"
+        assert [leg["direction"] for leg in report["legs"]] == directions
+        for leg in report["legs"]:
+            assert leg["status"] == "complete" and leg["error_kind"] is None
+            measurement = leg["measurement"]
+            assert abs(measurement["sender_throughput_mbps"] - 118.00000015) < 1e-10
+            assert measurement["client_intervals"][0]["ordinal"] == 1
+        assert b"127.0.0.1" not in out and fixture.encode() not in out
+
+    for mode in ["fail_download", "cancel_download", "fail_upload", "cancel_upload"]:
+        code, out, err, order = run(mode, ["--both"], "--json")
+        report = json.loads(out)
+        assert code == 2 and b"Result incomplete" in err
+        assert b"controlled test failure" not in out and b"controlled test failure" not in err
+        download, upload = report["legs"]
+        kind = "cancelled" if mode.startswith("cancel") else "process_exit"
+        if mode.endswith("download"):
+            assert order == ["download"]
+            assert report["status"] == ("cancelled" if kind == "cancelled" else "failed")
+            assert download["status"] == "incomplete" and download["measurement"] is None
+            assert download["error_kind"] == kind
+            assert upload["status"] == "not_started" and upload["measurement"] is None
+        else:
+            assert order == ["download", "upload"] and report["status"] == "partial"
+            assert download["status"] == "complete" and download["measurement"] is not None
+            assert upload["status"] == "incomplete" and upload["measurement"] is None
+            assert upload["error_kind"] == kind
+
+    for mode in ["fail_upload", "cancel_upload"]:
+        code, out, err, order = run(mode, [], "--json")
+        report = json.loads(out)
+        assert code == 2 and order == ["upload"]
+        assert report["status"] == ("cancelled" if mode.startswith("cancel") else "failed")
+        assert report["legs"][0]["measurement"] is None
+
+print("dual fake process smoke: order, reap, partial/cancel, explicit single default, JSON PASS")

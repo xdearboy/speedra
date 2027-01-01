@@ -67,6 +67,51 @@ with tempfile.TemporaryDirectory() as temp:
     assert "Speedra 2.0" in run("--version")[0]
     offline = run("--fixture",fixture,"--plain")[0]
     assert "OFFLINE FIXTURE" in offline and "118.00 Mbps" in offline and "12.75 ms" in offline
+    encoded, diagnostics = run("--fixture", fixture, "--json")
+    report = json.loads(encoded)
+    assert diagnostics == "" and report["schema_version"] == 1
+    assert report["source"] == "offline_fixture" and report["scope"] == "recording"
+    assert report["status"] == "complete" and len(report["legs"]) == 1
+    leg = report["legs"][0]
+    assert leg["direction"] == "unspecified" and leg["status"] == "complete"
+    assert leg["error_kind"] is None
+    measurement = leg["measurement"]
+    assert abs(measurement["sender_throughput_mbps"] - 118.00000015) < 1e-10
+    assert measurement["rtt_ms"] == 12.75 and measurement["bytes"] == 73750000
+    assert measurement["duration_seconds"] == 5.0 and measurement["retransmits"] == 2
+    assert [row["ordinal"] for row in measurement["client_intervals"]] == [1, 2, 3, 4, 5]
+    assert str(fixture) not in encoded and "127.0.0.1" not in encoded
+
+    zero = root / "synthetic zero.json"
+    zero.write_text(json.dumps({
+        "start": {"test_start": {"reverse": 1}},
+        "end": {"sum_sent": {"bits_per_second": 0, "bytes": 0, "seconds": 0, "retransmits": 0}},
+        "intervals": [{"sum": {"bits_per_second": 0}}],
+        "unrelated": "private marker",
+    }), encoding="utf-8")
+    encoded, _ = run("--fixture", zero, "--json")
+    leg = json.loads(encoded)["legs"][0]
+    assert leg["direction"] == "download" and leg["error_kind"] is None
+    assert leg["measurement"] == {
+        "sender_throughput_mbps": 0, "bytes": 0, "duration_seconds": 0,
+        "rtt_ms": None, "retransmits": 0, "client_intervals": [{"ordinal": 1, "average_mbps": 0}],
+    }
+    assert "private marker" not in encoded
+    malformed = root / "private malformed.json"
+    malformed.write_text('{"private marker":', encoding="utf-8")
+    for path, error_kind in [(malformed, "invalid_fixture"), (root / "missing", "fixture_read")]:
+        encoded, diagnostics = run("--fixture", path, "--json", expected=2)
+        report = json.loads(encoded)
+        assert report["status"] == "failed" and report["scope"] == "recording"
+        assert report["legs"][0]["status"] == "incomplete"
+        assert report["legs"][0]["measurement"] is None
+        assert report["legs"][0]["error_kind"] == error_kind
+        assert "private marker" not in encoded and str(path) not in encoded
+        assert "Result incomplete" in diagnostics
+    for invalid in [("--json",), ("--fixture", fixture, "--plain", "--json"),
+                    ("--interactive", "--json")]:
+        out, diagnostics = run(*invalid, expected=2)
+        assert out == "" and diagnostics
     assert profiles("list")[0].startswith("Local profiles: 0")
     assert not default.parent.exists(), "read-only default lookup created a directory"
     assert "No test started" in profiles("save","5201","Домашний узел")[0]

@@ -1,3 +1,4 @@
+mod export;
 mod menu;
 mod parser;
 mod profiles;
@@ -19,7 +20,21 @@ use std::{
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust [--interactive [--profile-file FILE]]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain]\n       speedra-rust --help | --version\nProfiles: --profiles [--profile-file FILE] list|save|select|import-preview|import-apply.\nInteractive selection needs a TTY. No network traffic until explicit start.";
+const USAGE: &str = "Usage: speedra-rust [--interactive [--profile-file FILE]]\n       speedra-rust --fixture FILE [--plain|--json]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain|--json]\n       speedra-rust --help | --version\nProfiles: --profiles [--profile-file FILE] list|save|select|import-preview|import-apply.\nInteractive selection needs a TTY. No network traffic until explicit start.";
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Output {
+    #[default]
+    Tui,
+    Plain,
+    Json,
+}
+fn parse_output(flag: &OsString) -> Option<Output> {
+    match flag.to_str() {
+        Some("--plain") => Some(Output::Plain),
+        Some("--json") => Some(Output::Json),
+        _ => None,
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Profiles(profiles::Command),
@@ -29,15 +44,15 @@ enum Mode {
     Version,
     Fixture {
         path: OsString,
-        plain: bool,
+        output: Output,
     },
     Both {
         port: u16,
-        plain: bool,
+        output: Output,
     },
     Loopback {
         port: u16,
-        plain: bool,
+        output: Output,
         direction: Direction,
     },
 }
@@ -55,37 +70,37 @@ fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
         [flag] if flag == "--version" => Ok(Mode::Version),
         [flag, path] if flag == "--fixture" => Ok(Mode::Fixture {
             path: path.clone(),
-            plain: false,
+            output: Output::Tui,
         }),
-        [flag, path, plain] if flag == "--fixture" && plain == "--plain" => Ok(Mode::Fixture {
+        [flag, path, output] if flag == "--fixture" => Ok(Mode::Fixture {
             path: path.clone(),
-            plain: true,
+            output: parse_output(output).ok_or(USAGE)?,
         }),
         [flag, port, options @ ..] if flag == "--loopback" => {
-            if matches!(options, [both] if both == "--both")
-                || matches!(options, [both, plain] if both == "--both" && plain == "--plain")
-            {
+            if matches!(options.first(), Some(both) if both == "--both") {
+                let output = match options {
+                    [_] => Output::Tui,
+                    [_, flag] => parse_output(flag).ok_or(USAGE)?,
+                    _ => return Err(USAGE),
+                };
                 return Ok(Mode::Both {
                     port: parse_port(port)?,
-                    plain: options.len() == 2,
+                    output,
                 });
             }
-            let (direction, plain) = match options {
-                [] => (Direction::Upload, false),
-                [flag] if flag == "--plain" => (Direction::Upload, true),
-                [flag] if flag == "--upload" => (Direction::Upload, false),
-                [flag] if flag == "--download" => (Direction::Download, false),
-                [flag, plain] if flag == "--upload" && plain == "--plain" => {
-                    (Direction::Upload, true)
-                }
-                [flag, plain] if flag == "--download" && plain == "--plain" => {
-                    (Direction::Download, true)
-                }
+            let (direction, output_flags) = match options.first().and_then(|f| f.to_str()) {
+                Some("--upload") => (Direction::Upload, &options[1..]),
+                Some("--download") => (Direction::Download, &options[1..]),
+                _ => (Direction::Upload, options),
+            };
+            let output = match output_flags {
+                [] => Output::Tui,
+                [flag] => parse_output(flag).ok_or(USAGE)?,
                 _ => return Err(USAGE),
             };
             Ok(Mode::Loopback {
                 port: parse_port(port)?,
-                plain,
+                output,
                 direction,
             })
         }
@@ -99,7 +114,9 @@ fn parse_port(port: &OsString) -> Result<u16, &'static str> {
 }
 fn require_tty() -> Result<(), &'static str> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        Err("Interactive view needs a TTY. Use --fixture FILE --plain or --loopback PORT --plain.")
+        Err(
+            "Interactive view needs a TTY. Use --plain or --json with --fixture FILE or --loopback PORT.",
+        )
     } else {
         Ok(())
     }
@@ -136,6 +153,18 @@ fn write_output(mut output: impl Write, text: &str) -> io::Result<()> {
     }
 }
 
+fn write_report(report: export::Report) -> Result<(), Box<dyn std::error::Error>> {
+    let complete = report.complete();
+    let mut encoded = serde_json::to_string(&report)?;
+    encoded.push('\n');
+    write_output(io::stdout().lock(), &encoded)?;
+    if complete {
+        Ok(())
+    } else {
+        Err("Result incomplete; see JSON status and error_kind".into())
+    }
+}
+
 fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     match parse_cli(args)? {
         Mode::Profiles(cmd) => write_output(io::stdout().lock(), &profiles::run(cmd)?)?,
@@ -149,21 +178,41 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         }
         Mode::Help => write_output(io::stdout().lock(), &format!("{USAGE}\n"))?,
         Mode::Version => write_output(io::stdout().lock(), &format!("{VERSION}\n"))?,
-        Mode::Fixture { path, plain } => {
+        Mode::Fixture { path, output } => {
+            if output == Output::Json {
+                let report = match load_fixture(Path::new(&path)) {
+                    Ok(stats) => export::Report::offline(&stats),
+                    Err(err) => export::Report::fixture_error(
+                        if err.downcast_ref::<parser::ParseError>().is_some() {
+                            export::ErrorKind::InvalidFixture
+                        } else {
+                            export::ErrorKind::FixtureRead
+                        },
+                    ),
+                };
+                return write_report(report);
+            }
             let stats = load_fixture(Path::new(&path))?;
-            if plain {
+            if output == Output::Plain {
                 write_output(io::stdout().lock(), &stats.summary(parser::Source::Offline))?;
             } else {
                 require_tty()?;
                 ui::run(stats)?;
             }
         }
-        Mode::Both { port, plain } => {
-            if !plain {
+        Mode::Both { port, output } => {
+            if output == Output::Json {
+                let report = match signal_flag() {
+                    Ok(signal) => export::Report::both(&runner::run_both(port, &signal)),
+                    Err(_) => export::Report::both_error(export::ErrorKind::SignalSetup),
+                };
+                return write_report(report);
+            }
+            if output == Output::Tui {
                 require_tty()?;
             }
             let signal = signal_flag()?;
-            if plain {
+            if output == Output::Plain {
                 let result = runner::run_both(port, &signal);
                 write_output(io::stdout().lock(), &result.summary(port))?;
                 if !result.complete() {
@@ -175,14 +224,34 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         }
         Mode::Loopback {
             port,
-            plain,
+            output,
             direction,
         } => {
-            if !plain {
+            if output == Output::Json {
+                let report = match signal_flag() {
+                    Ok(signal) => {
+                        let result = runner::run_loopback(port, direction, &signal);
+                        // Match plain mode's final cancel check, without discarding other errors.
+                        let result = result.and_then(|stats| {
+                            if signal.load(Ordering::Acquire) {
+                                Err(runner::RunError::Cancelled)
+                            } else {
+                                Ok(stats)
+                            }
+                        });
+                        export::Report::loopback(direction, result)
+                    }
+                    Err(_) => {
+                        export::Report::loopback_error(direction, export::ErrorKind::SignalSetup)
+                    }
+                };
+                return write_report(report);
+            }
+            if output == Output::Tui {
                 require_tty()?;
             }
             let cancel = signal_flag()?;
-            if plain {
+            if output == Output::Plain {
                 let _ = writeln!(
                     io::stderr(),
                     "Running iperf3 on 127.0.0.1:{port} ({}, local only; Ctrl-C cancels)",
@@ -235,6 +304,51 @@ mod tests {
         );
     }
     #[test]
+    fn json_is_explicit_and_exclusive() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_cli(&args(&["--fixture", "local.json", "--json"])),
+            Ok(Mode::Fixture {
+                path: "local.json".into(),
+                output: Output::Json
+            })
+        );
+        assert_eq!(
+            parse_cli(&args(&["--loopback", "5201", "--json"])),
+            Ok(Mode::Loopback {
+                port: 5201,
+                direction: Direction::Upload,
+                output: Output::Json
+            })
+        );
+        assert_eq!(
+            parse_cli(&args(&["--loopback", "5201", "--download", "--json"])),
+            Ok(Mode::Loopback {
+                port: 5201,
+                direction: Direction::Download,
+                output: Output::Json
+            })
+        );
+        assert_eq!(
+            parse_cli(&args(&["--loopback", "5201", "--both", "--json"])),
+            Ok(Mode::Both {
+                port: 5201,
+                output: Output::Json
+            })
+        );
+        for invalid in [
+            vec!["--json"],
+            vec!["--interactive", "--json"],
+            vec!["--fixture", "f", "--plain", "--json"],
+            vec!["--fixture", "f", "--json", "--json"],
+            vec!["--loopback", "5201", "--both", "--plain", "--json"],
+            vec!["--loopback", "5201", "--json", "--upload"],
+            vec!["--profiles", "--json"],
+        ] {
+            assert!(parse_cli(&args(&invalid)).is_err(), "{invalid:?}");
+        }
+    }
+    #[test]
     fn commands_are_strict() {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(parse_cli(&args(&[])), Ok(Mode::Interactive));
@@ -253,7 +367,7 @@ mod tests {
             parse_cli(&args(&["--fixture", "local.json", "--plain"])),
             Ok(Mode::Fixture {
                 path: "local.json".into(),
-                plain: true
+                output: Output::Plain
             })
         );
         assert!(parse_cli(&args(&["--fixture"])).is_err());
@@ -262,7 +376,7 @@ mod tests {
             parse_cli(&args(&["--loopback", "5201", "--plain"])),
             Ok(Mode::Loopback {
                 port: 5201,
-                plain: true,
+                output: Output::Plain,
                 direction: Direction::Upload
             })
         );
@@ -270,7 +384,7 @@ mod tests {
             parse_cli(&args(&["--loopback", "5201", "--download", "--plain"])),
             Ok(Mode::Loopback {
                 port: 5201,
-                plain: true,
+                output: Output::Plain,
                 direction: Direction::Download
             })
         );
@@ -278,7 +392,7 @@ mod tests {
             parse_cli(&args(&["--loopback", "5201", "--both", "--plain"])),
             Ok(Mode::Both {
                 port: 5201,
-                plain: true
+                output: Output::Plain
             })
         );
         assert!(parse_cli(&args(&["--loopback", "5201", "--both", "--upload"])).is_err());
