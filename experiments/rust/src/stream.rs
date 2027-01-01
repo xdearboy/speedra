@@ -1,5 +1,5 @@
 //! Strict bounded decoder for the iperf3 3.18 --json-stream NDJSON protocol.
-use crate::parser::{self, Stats};
+use crate::parser::{self, Direction, Stats};
 use serde::Deserialize;
 
 const MAX_LINE: usize = 256 * 1024;
@@ -57,6 +57,8 @@ pub struct StreamDecoder {
     line: Vec<u8>,
     total: usize,
     started: bool,
+    direction: Option<Direction>,
+    expected: Option<Direction>,
     interval_count: usize,
     samples: Vec<Sample>,
     end: Option<parser::End>,
@@ -64,6 +66,12 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
+    pub fn expecting(direction: Direction) -> Self {
+        Self {
+            expected: Some(direction),
+            ..Self::default()
+        }
+    }
     pub fn push(
         &mut self,
         input: &[u8],
@@ -104,6 +112,12 @@ impl StreamDecoder {
                     Event::Start(data) => {
                         if self.started || !data.is_object() {
                             return Err(DecodeError::Invalid("duplicate or invalid start"));
+                        }
+                        self.direction =
+                            parser::direction_from_start(&data).map_err(DecodeError::Metrics)?;
+                        if let Some(expected) = self.expected {
+                            parser::check_direction(self.direction, expected)
+                                .map_err(DecodeError::Metrics)?;
                         }
                         self.started = true;
                     }
@@ -154,7 +168,10 @@ impl StreamDecoder {
             .into_iter()
             .map(|sample| (sample.index, sample.mbps))
             .unzip();
-        parser::stats_from_end(end, intervals, indices).map_err(DecodeError::Metrics)
+        let mut stats =
+            parser::stats_from_end(end, intervals, indices).map_err(DecodeError::Metrics)?;
+        stats.direction = self.direction;
+        Ok(stats)
     }
 }
 
@@ -167,6 +184,27 @@ mod tests {
     const OMITTED: &[u8] = b"{\"event\":\"interval\",\"data\":{\"sum\":{\"bits_per_second\":5000000,\"omitted\":true}}}\n";
     const END: &[u8] = b"{\"event\":\"end\",\"data\":{\"sum_sent\":{\"bits_per_second\":1250000,\"bytes\":3000,\"seconds\":2},\"streams\":[{\"receiver\":{\"mean_rtt\":1500}}]}}\n";
 
+    #[test]
+    fn reverse_mismatch_fails_before_any_sample() {
+        let start = b"{\"event\":\"start\",\"data\":{\"test_start\":{\"reverse\":1}}}\n";
+        let mut decoder = StreamDecoder::expecting(Direction::Upload);
+        assert!(
+            decoder
+                .push(start, |_| panic!("unexpected sample"))
+                .is_err()
+        );
+        assert!(
+            decoder
+                .push(INTERVAL, |_| panic!("unexpected sample"))
+                .is_err()
+        );
+        let mut decoder = StreamDecoder::expecting(Direction::Download);
+        decoder.push(start, |_| {}).unwrap();
+        decoder.push(INTERVAL, |_| {}).unwrap();
+        decoder.push(END, |_| {}).unwrap();
+        let stats = decoder.finish().unwrap();
+        assert_eq!(stats.direction, Some(Direction::Download));
+    }
     #[test]
     fn chunks_crlf_and_multiple_lines_preserve_measured_indices_and_zero() {
         let mut d = StreamDecoder::default();

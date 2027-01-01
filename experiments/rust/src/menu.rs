@@ -1,4 +1,5 @@
 //! Interactive start reducer. Selecting or editing never launches a process.
+use crate::parser::Direction;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -18,7 +19,7 @@ enum Choice {
 pub enum Action {
     None,
     Offline,
-    Loopback(u16),
+    Loopback(u16, Direction),
     Quit,
 }
 
@@ -31,6 +32,7 @@ pub fn parse_port(text: &str) -> Option<u16> {
 
 pub struct Menu {
     choice: Choice,
+    direction: Direction,
     port: String,
     invalid_edit: bool,
     notice: String,
@@ -40,6 +42,7 @@ impl Default for Menu {
     fn default() -> Self {
         Self {
             choice: Choice::Offline,
+            direction: Direction::Upload,
             port: "5201".into(),
             invalid_edit: false,
             notice: String::new(),
@@ -89,6 +92,13 @@ impl Menu {
                 };
                 self.notice.clear();
             }
+            KeyCode::Left | KeyCode::Right if self.choice == Choice::Loopback => {
+                self.direction = match self.direction {
+                    Direction::Upload => Direction::Download,
+                    Direction::Download => Direction::Upload,
+                };
+                self.notice.clear();
+            }
             KeyCode::Enter => match self.choice {
                 Choice::Offline => {
                     self.notice.clear();
@@ -99,7 +109,7 @@ impl Menu {
                         && let Some(port) = parse_port(&self.port)
                     {
                         self.notice.clear();
-                        return Action::Loopback(port);
+                        return Action::Loopback(port, self.direction);
                     }
                     self.notice("Port must be ASCII digits 1-65535; edit it before starting.");
                 }
@@ -144,10 +154,20 @@ impl Menu {
         if area.is_empty() {
             return;
         }
-        let [title, subtitle, choices, port, safety, message, help] = Layout::vertical([
+        let [
+            title,
+            subtitle,
+            choices,
+            port,
+            direction,
+            safety,
+            message,
+            help,
+        ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(0),
@@ -185,8 +205,17 @@ impl Menu {
             &self.port
         };
         frame.render_widget(
-            Paragraph::new(format!("Port: [{shown}] (local only)")).style(port_style),
+            Paragraph::new(format!("Port: [{shown}] (BS/Ctrl-U: edit)")).style(port_style),
             port,
+        );
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Direction: {} ({})",
+                self.direction.label(),
+                self.direction.flow()
+            ))
+            .style(port_style),
+            direction,
         );
         frame.render_widget(Paragraph::new("No network traffic until Enter."), safety);
         if !self.notice.is_empty() {
@@ -200,7 +229,7 @@ impl Menu {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from("Up/Down/Tab: select | Enter: start"),
-                Line::from("Backspace/Ctrl-U: port | q/Esc: quit"),
+                Line::from("Left/Right: direction | q/Esc: quit"),
             ])
             .style(muted),
             help,
@@ -222,7 +251,10 @@ mod tests {
         assert_eq!(menu.key(key(KeyCode::Up)), Action::None);
         assert_eq!(menu.key(key(KeyCode::Enter)), Action::Offline);
         assert_eq!(menu.key(key(KeyCode::Tab)), Action::None);
-        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(5201));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5201, Direction::Upload)
+        );
         assert_eq!(
             menu.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
             Action::None
@@ -234,7 +266,10 @@ mod tests {
         assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
         menu.key(key(KeyCode::Backspace));
         menu.key(key(KeyCode::Char('5')));
-        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(65535));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(65535, Direction::Upload)
+        );
         menu.key(key(KeyCode::Char('9')));
         assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
         for bad in [
@@ -253,6 +288,26 @@ mod tests {
         assert_eq!(parse_port("1"), Some(1));
         assert_eq!(parse_port("65535"), Some(65535));
         assert_eq!(menu.key(key(KeyCode::Esc)), Action::Quit);
+    }
+    #[test]
+    fn direction_selection_does_not_start_or_clear_invalid_port() {
+        let mut menu = Menu::default();
+        assert_eq!(menu.key(key(KeyCode::Right)), Action::None);
+        assert_eq!(menu.direction, Direction::Upload);
+        menu.key(key(KeyCode::Down));
+        assert_eq!(menu.key(key(KeyCode::Right)), Action::None);
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5201, Direction::Download)
+        );
+        assert_eq!(menu.key(key(KeyCode::Left)), Action::None);
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5201, Direction::Upload)
+        );
+        menu.event(Event::Paste("1a2".into()));
+        menu.key(key(KeyCode::Right));
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
     }
     #[test]
     fn menu_render_preserves_provenance_and_focus_across_terminal_sizes() {
@@ -300,7 +355,10 @@ mod tests {
         assert!(!menu.invalid_edit);
         assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
         menu.key(key(KeyCode::Char('7')));
-        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(7));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(7, Direction::Upload)
+        );
     }
     #[test]
     fn bracketed_paste_is_atomic_port_edit_only_and_cannot_start() {
@@ -310,7 +368,10 @@ mod tests {
         menu.key(key(KeyCode::Down));
         assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
         assert_eq!(menu.port, "1234");
-        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(1234));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(1234, Direction::Upload)
+        );
         for invalid in [
             "1a2",
             "1\n2",

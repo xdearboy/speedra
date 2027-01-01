@@ -1,6 +1,6 @@
 use crate::{
     menu::{Action, Menu},
-    parser::{self, Source, Stats},
+    parser::{self, Direction, Source, Stats},
     runner::{self, LiveProgress, StreamMode},
     stream::Sample,
 };
@@ -124,7 +124,7 @@ fn summary_lines(state: &State, compact: bool) -> Vec<Line<'static>> {
         .map_or_else(|| "n/a".into(), |value| format!("{} ms", metric(value)));
     let duration = metric(stats.seconds);
     let mut lines = vec![Line::from(Span::styled(
-        format!("Throughput   {} Mbps", metric(stats.mbps)),
+        format!("Throughput   {} Mbps (sender)", metric(stats.mbps)),
         highlight,
     ))];
     if compact {
@@ -144,8 +144,13 @@ fn summary_lines(state: &State, compact: bool) -> Vec<Line<'static>> {
             Line::from(format!("Retransmits  {}", stats.retransmits_text())),
         ]);
     }
+    let intervals_label = if matches!(state.source, Source::Loopback(..)) {
+        "Client intervals"
+    } else {
+        "Intervals"
+    };
     lines.push(Line::from(format!(
-        "Intervals ({} total) / page {} of {}",
+        "{intervals_label} ({} total) / page {} of {}",
         stats.intervals.len(),
         state.page + 1,
         state.pages()
@@ -263,9 +268,20 @@ fn draw(frame: &mut Frame<'_>, state: &State) {
     }
     let mode = results_layout(area);
     let source = match state.source {
-        Source::Loopback(port) if mode == ResultsLayout::Compact => {
-            format!("LIVE LOOPBACK 127.0.0.1:{port}\nnot internet speed")
+        Source::Loopback(port, direction) if mode == ResultsLayout::Compact => {
+            format!(
+                "LIVE LOOPBACK 127.0.0.1:{port}\nnot internet speed | {}",
+                direction.label()
+            )
         }
+        Source::Offline => format!(
+            "{} | Direction: {}",
+            Source::Offline.label(),
+            state
+                .stats
+                .direction
+                .map_or("unspecified", Direction::label)
+        ),
         source => source.label(),
     };
     let source_height = if !source.contains('\n') && source.len() <= usize::from(area.width) {
@@ -396,19 +412,24 @@ pub fn run(stats: Stats) -> io::Result<()> {
 
 fn draw_running(
     frame: &mut Frame<'_>,
-    port: u16,
+    target: (u16, Direction),
     elapsed: Duration,
     stopping: bool,
     from_menu: bool,
     mode: StreamMode,
     samples: &[Sample],
 ) {
+    let (port, direction) = target;
     let highlight = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
     let mut lines = vec![
         Line::from("SPEEDRA / 2.0 LAB"),
-        Line::from(format!("LOCAL LOOPBACK: 127.0.0.1:{port}")),
+        Line::from(format!(
+            "LOCAL LOOPBACK: 127.0.0.1:{port} | {} ({})",
+            direction.label(),
+            direction.flow()
+        )),
         Line::from(if stopping {
             "Cancelling / cleaning up"
         } else {
@@ -419,7 +440,7 @@ fn draw_running(
             }
         }),
         Line::from(format!(
-            "Elapsed: {:.1} s (run timeout: {} s)",
+            "Elapsed: {:.1} s (includes capability probe; test timeout: {} s)",
             elapsed.as_secs_f64(),
             runner::RUN_TIMEOUT.as_secs()
         )),
@@ -441,7 +462,7 @@ fn draw_running(
                 if let Some(last) = samples.last() {
                     lines.push(Line::styled(
                         format!(
-                            "Latest interval avg: #{} {} Mbps",
+                            "Latest interval avg: #{} {} Mbps (client)",
                             last.index,
                             metric(last.mbps)
                         ),
@@ -504,6 +525,7 @@ fn running_key(key: KeyEvent, from_menu: bool) -> Option<Navigation> {
 fn run_worker(
     terminal: &mut RealTerminal,
     port: u16,
+    direction: Direction,
     signal: &AtomicBool,
     from_menu: bool,
 ) -> Result<WorkOutcome, Box<dyn std::error::Error>> {
@@ -515,8 +537,9 @@ fn run_worker(
     let worker_cancel = Arc::clone(&cancel);
     let progress = Arc::new(LiveProgress::default());
     let worker_progress = Arc::clone(&progress);
-    let worker =
-        thread::spawn(move || runner::run_live_loopback(port, &worker_cancel, &worker_progress));
+    let worker = thread::spawn(move || {
+        runner::run_live_loopback(port, direction, &worker_cancel, &worker_progress)
+    });
     let mut samples = Vec::new();
     let mut navigation = None;
     let wait = (|| -> io::Result<()> {
@@ -529,7 +552,7 @@ fn run_worker(
             terminal.draw(|frame| {
                 draw_running(
                     frame,
-                    port,
+                    (port, direction),
                     started.elapsed(),
                     cancel.load(Ordering::Acquire),
                     from_menu,
@@ -581,15 +604,19 @@ fn finish_work(
     }
 }
 
-pub fn run_loopback(port: u16, signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_loopback(
+    port: u16,
+    direction: Direction,
+    signal: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    match run_worker(&mut terminal, port, &signal, false)? {
+    match run_worker(&mut terminal, port, direction, &signal, false)? {
         WorkOutcome::Complete(stats) => {
             results(
                 &mut terminal,
                 stats,
-                Source::Loopback(port),
+                Source::Loopback(port, direction),
                 Some(&signal),
                 false,
             )?;
@@ -623,23 +650,27 @@ pub fn interactive(signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Er
                     return Ok(());
                 }
             }
-            Action::Loopback(port) => match run_worker(&mut terminal, port, &signal, true)? {
-                WorkOutcome::Complete(stats) => {
-                    if results(
-                        &mut terminal,
-                        stats,
-                        Source::Loopback(port),
-                        Some(&signal),
-                        true,
-                    )? == Navigation::Quit
-                    {
-                        return Ok(());
+            Action::Loopback(port, direction) => {
+                match run_worker(&mut terminal, port, direction, &signal, true)? {
+                    WorkOutcome::Complete(stats) => {
+                        if results(
+                            &mut terminal,
+                            stats,
+                            Source::Loopback(port, direction),
+                            Some(&signal),
+                            true,
+                        )? == Navigation::Quit
+                        {
+                            return Ok(());
+                        }
                     }
+                    WorkOutcome::Back => {
+                        menu.notice("Cancelled; no result. Choose a mode to retry.")
+                    }
+                    WorkOutcome::Quit => return Ok(()),
+                    WorkOutcome::Failed(err) => menu.notice(err.to_string()),
                 }
-                WorkOutcome::Back => menu.notice("Cancelled; no result. Choose a mode to retry."),
-                WorkOutcome::Quit => return Ok(()),
-                WorkOutcome::Failed(err) => menu.notice(err.to_string()),
-            },
+            }
         }
     }
 }
@@ -686,7 +717,7 @@ mod tests {
         t.draw(|frame| {
             draw_running(
                 frame,
-                5201,
+                (5201, Direction::Upload),
                 Duration::from_secs(1),
                 false,
                 false,
@@ -706,7 +737,7 @@ mod tests {
         assert!(content.contains("Elapsed: 1.0 s"));
         assert!(!content.contains("Throughput"));
         let mut s = state();
-        s.source = Source::Loopback(5201);
+        s.source = Source::Loopback(5201, Direction::Upload);
         t.draw(|frame| draw(frame, &s)).unwrap();
         let content: String = t
             .backend()
@@ -765,7 +796,7 @@ mod tests {
         assert!(!compact.contains("Interval chart"));
         assert!(!has_chart_points(&compact));
         let mut live = state();
-        live.source = Source::Loopback(5201);
+        live.source = Source::Loopback(5201, Direction::Upload);
         let small_live = render_state(&live, 40, 12);
         assert!(small_live.contains("LIVE LOOPBACK"));
         assert!(small_live.contains("not internet speed"));
@@ -905,7 +936,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                5201,
+                (5201, Direction::Upload),
                 Duration::from_secs(1),
                 false,
                 false,
@@ -931,7 +962,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                5201,
+                (5201, Direction::Upload),
                 Duration::from_secs(1),
                 false,
                 false,
@@ -947,7 +978,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                5201,
+                (5201, Direction::Upload),
                 Duration::from_secs(2),
                 false,
                 true,
@@ -963,7 +994,7 @@ mod tests {
         t.draw(|f| {
             draw_running(
                 f,
-                5201,
+                (5201, Direction::Upload),
                 Duration::from_secs(2),
                 true,
                 true,
@@ -979,7 +1010,7 @@ mod tests {
         let mut stats = state().stats;
         stats.intervals = vec![0.0, 2.5];
         stats.interval_indices = vec![2, 4];
-        let final_state = State::new(stats, Source::Loopback(5201));
+        let final_state = State::new(stats, Source::Loopback(5201, Direction::Upload));
         let rendered = render_state(&final_state, 80, 24);
         assert!(rendered.contains("#2  0.00 Mbps"));
         assert!(rendered.contains("#4  2.50 Mbps"));

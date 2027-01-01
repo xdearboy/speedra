@@ -20,20 +20,22 @@ import os,sys,json,time
 from pathlib import Path
 trace=Path(os.environ["SPEEDRA_STREAM_TRACE"])
 mode=os.environ["SPEEDRA_STREAM_MODE"]
+download=os.environ.get("SPEEDRA_STREAM_DOWNLOAD")=="1"
+reverse=int(download and mode!="mismatch")
 with trace.open("a") as out: out.write(json.dumps(sys.argv[1:])+"\n")
 if sys.argv[1:]==["--help"]:
-    print("--forceflush", "--json-stream" if mode!="classic" else "-J")
+    print("--forceflush", "--json-stream" if mode not in ("classic","classic-mismatch") else "-J")
     raise SystemExit(0)
-base=["-c","127.0.0.1","-p","5201","-t","2","-P","1","-b","10M"]
-if mode=="classic":
+base=["-c","127.0.0.1","-p","5201","-t","2","-P","1","-b","10M"] + (["-R"] if download else [])
+if mode in ("classic","classic-mismatch"):
     assert sys.argv[1:]==base+["-J"]
     time.sleep(.65)
-    print(json.dumps({"end":{"sum_sent":{"bits_per_second":12500000,"bytes":1000,"seconds":2}},"intervals":[{"sum":{"bits_per_second":12500000}}]}))
+    print(json.dumps({"start":{"test_start":{"reverse":0 if mode=="classic-mismatch" else reverse}},"end":{"sum_sent":{"bits_per_second":12500000,"bytes":1000,"seconds":2}},"intervals":[{"sum":{"bits_per_second":12500000}}]}))
     raise SystemExit(0)
 assert sys.argv[1:]==base+["--json-stream","--forceflush"]
 Path(os.environ["SPEEDRA_STREAM_PID"]).write_text(str(os.getpid()))
 def send(event,data): print(json.dumps({"event":event,"data":data}),flush=True)
-send("start",{})
+send("start",{"test_start":{"reverse":reverse}})
 time.sleep(.35)
 send("interval",{"sum":{"bits_per_second":0,"omitted":False}})
 time.sleep(.8)
@@ -65,14 +67,14 @@ def has_points(data):
     return any("\u2801" <= ch <= "\u28ff" for ch in data.decode("utf-8",errors="ignore"))
 
 
-def exercise(path,mode,cancel=False):
-    trace=path/f"trace-{mode}-{cancel}"
-    pidfile=path/f"pid-{mode}-{cancel}"
-    endfile=path/f"end-{mode}-{cancel}"
+def exercise(path,mode,cancel=False,download=False):
+    trace=path/f"trace-{mode}-{cancel}-{download}"
+    pidfile=path/f"pid-{mode}-{cancel}-{download}"
+    endfile=path/f"end-{mode}-{cancel}-{download}"
     pid,fd=pty.fork()
     if pid==0:
-        os.environ.update(TERM="xterm-256color",PATH=str(path),SPEEDRA_STREAM_MODE=mode,SPEEDRA_STREAM_TRACE=str(trace),SPEEDRA_STREAM_PID=str(pidfile),SPEEDRA_STREAM_END=str(endfile))
-        os.execv(binary,[binary,"--loopback","5201"])
+        os.environ.update(TERM="xterm-256color",PATH=str(path),SPEEDRA_STREAM_MODE=mode,SPEEDRA_STREAM_TRACE=str(trace),SPEEDRA_STREAM_PID=str(pidfile),SPEEDRA_STREAM_END=str(endfile),SPEEDRA_STREAM_DOWNLOAD=str(int(download)))
+        os.execv(binary,[binary,"--loopback","5201"]+(["--download"] if download else []))
     fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",24,80,0,0))
     os.set_blocking(fd,False)
     out=b""
@@ -89,7 +91,7 @@ def exercise(path,mode,cancel=False):
                 if cancel:
                     os.write(fd,b"q")
                     sent=True
-            if not sent and not cancel and mode!="error" and b"Throughput" in out:
+            if not sent and not cancel and mode not in ("error","mismatch","classic-mismatch") and b"Throughput" in out:
                 os.write(fd,b"q")
                 sent=True
             waited,result=os.waitpid(pid,os.WNOHANG)
@@ -102,12 +104,18 @@ def exercise(path,mode,cancel=False):
         calls=[json.loads(line) for line in trace.read_text().splitlines()]
         assert len(calls)==2 and calls[0]==["--help"], calls
         assert calls[1][:10]==["-c","127.0.0.1","-p","5201","-t","2","-P","1","-b","10M"]
-        if mode=="classic":
+        suffix=(["-R"] if download else [])
+        assert (b"Download" if download else b"Upload") in out
+        if mode in ("mismatch","classic-mismatch"):
+            assert status!=0 and not saw_sample and b"Throughput" not in out
+            assert b"direction does not match" in out, repr(out[-1500:])
+            assert calls[1][10:]==suffix+(["-J"] if mode=="classic-mismatch" else ["--json-stream","--forceflush"])
+        elif mode=="classic":
             assert status==0 and b"Throughput" in out and not saw_sample
-            assert b"classic" in out and calls[1][10:]==["-J"]
+            assert b"classic" in out and calls[1][10:]==suffix+["-J"]
         else:
             assert saw_sample, "actual staged zero interval and chart not rendered before final result"
-            assert calls[1][10:]==["--json-stream","--forceflush"]
+            assert calls[1][10:]==suffix+["--json-stream","--forceflush"]
             if cancel:
                 assert status!=0 and b"cancelled" in out and b"Throughput" not in out
                 assert not endfile.exists(), "cancelled fake process emitted late end"
@@ -132,4 +140,9 @@ with tempfile.TemporaryDirectory() as tmp:
     exercise(path,"stream",cancel=True)
     exercise(path,"error")
     exercise(path,"classic")
+    exercise(path,"stream",download=True)
+    exercise(path,"stream",cancel=True,download=True)
+    exercise(path,"classic",download=True)
+    exercise(path,"mismatch",download=True)
+    exercise(path,"classic-mismatch",download=True)
 print("Staged subprocess smoke passed: real arrived zero sample/graph before result, cancellation/error no success, preflight fallback final-only, one invocation each.")

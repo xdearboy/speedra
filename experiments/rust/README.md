@@ -37,7 +37,8 @@ The default or explicit `--interactive` entry opens a TTY-only selection
 menu. Choose Offline demo (bundled recorded fixture, no process or network)
 or Own loopback (literal IPv4 127.0.0.1 only); nothing starts until Enter.
 Up/Down/Tab switches the selection, and on loopback the port field accepts
-only ASCII digits 1–65535 (Backspace deletes, Ctrl-U clears). Invalid input
+only ASCII digits 1–65535 (Backspace deletes, Ctrl-U clears). Left/Right
+selects Upload (default) or Download without starting anything. Invalid input
 stays rejected until Backspace or Ctrl-U; a later digit cannot silently turn
 an invalid edit into a valid port. On terminals that support bracketed paste,
 pasting a complete valid port replaces the field but never starts a test.
@@ -85,13 +86,24 @@ Then, from `experiments/rust`, run a local test:
 ./target/release/speedra-rust --loopback 5201
 # or, on a fresh one-off server:
 ./target/release/speedra-rust --loopback 5201 --plain
+# on a fresh one-off server, select only reverse/download:
+./target/release/speedra-rust --loopback 5201 --download
+# optional --plain after --download (or --upload)
 ```
 
-This mode accepts only a port (1–65535), always uses the literal target
+This mode accepts only a port (1–65535), optional explicit --upload/--download
+and --plain, always uses the literal target
 `127.0.0.1`, and requests a single TCP stream for two seconds at 10 Mbit/s.
 It invokes a trusted iperf3 executable from PATH directly without a shell or
 arbitrary arguments. That rate is a requested pacing limit, not a measured
-Internet speed or a strict per-packet bandwidth cap. Never point it at a
+Internet speed or a strict per-packet bandwidth cap. Upload is client-to-server;
+Download requests iperf3 reverse mode (-R), server-to-client. One selected
+leg per invocation; no automatic second or simultaneous bidirectional test.
+Use a fresh owned one-off server for each direction. Final throughput is sender-side
+(end.sum_sent), while live/client interval averages are measured at the client.
+When start.test_start.reverse is present, validate numeric 0/1 and reject a
+mismatch to the requested direction. Offline recordings without that metadata
+have unspecified direction. Never point it at a
 forwarded/proxied local port intended to reach an external network.
 
 Before an interactive connection the program runs the local executable's bounded

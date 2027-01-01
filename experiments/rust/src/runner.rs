@@ -1,6 +1,6 @@
 //! A bounded, explicit IPv4 loopback-only process adapter. No shell, DNS or public targets.
 use crate::{
-    parser::{self, Stats},
+    parser::{self, Direction, Stats},
     stream::{DecodeError, Sample, StreamDecoder},
 };
 use std::{
@@ -108,10 +108,10 @@ impl LiveProgress {
     }
 }
 
-fn command(port: u16) -> Command {
-    command_mode(port, false)
+fn command(port: u16, direction: Direction) -> Command {
+    command_mode(port, direction, false)
 }
-fn command_mode(port: u16, streaming: bool) -> Command {
+fn command_mode(port: u16, direction: Direction, streaming: bool) -> Command {
     let mut cmd = Command::new("iperf3");
     // Fixed literal target, one TCP stream, two seconds at a requested 10 Mbit/s.
     // No caller-supplied host, flags, executable path or shell interpretation.
@@ -127,6 +127,9 @@ fn command_mode(port: u16, streaming: bool) -> Command {
         "-b",
         "10M",
     ]);
+    if direction == Direction::Download {
+        cmd.arg("-R");
+    }
     if streaming {
         cmd.args(["--json-stream", "--forceflush"]);
     } else {
@@ -293,6 +296,12 @@ fn parse_output(captured: Captured) -> Result<Stats, RunError> {
     parser::parse(&captured.stdout).map_err(RunError::Parse)
 }
 
+fn parse_directed_output(captured: Captured, direction: Direction) -> Result<Stats, RunError> {
+    let stats = parse_output(captured)?;
+    parser::check_direction(stats.direction, direction).map_err(RunError::Parse)?;
+    Ok(stats)
+}
+
 fn supports_stream(help: &[u8]) -> bool {
     let Ok(help) = std::str::from_utf8(help) else {
         return false;
@@ -314,8 +323,9 @@ async fn read_stream(
     mut reader: impl AsyncRead + Unpin,
     progress: &LiveProgress,
     cancel: &AtomicBool,
+    direction: Direction,
 ) -> Result<StreamDecoder, RunError> {
-    let mut decoder = StreamDecoder::default();
+    let mut decoder = StreamDecoder::expecting(direction);
     let mut buffer = [0; 8192];
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -355,6 +365,7 @@ fn finalize_stream(captured: Captured<StreamDecoder>) -> Result<Stats, RunError>
 // No automatic retry after a failed stream.
 pub fn run_live_loopback(
     port: u16,
+    direction: Direction,
     cancel: &AtomicBool,
     progress: &LiveProgress,
 ) -> Result<Stats, RunError> {
@@ -379,25 +390,25 @@ pub fn run_live_loopback(
         if supports_stream(&probe.stdout) {
             progress.set_mode(StreamMode::Streaming);
             let captured = capture_with(
-                command_mode(port, true),
+                command_mode(port, direction, true),
                 cancel,
                 RUN_TIMEOUT,
                 STDERR_LIMIT,
-                |reader| read_stream(reader, progress, cancel),
+                |reader| read_stream(reader, progress, cancel, direction),
             )
             .await?;
             finalize_stream(captured)
         } else {
             progress.set_mode(StreamMode::Classic);
             capture(
-                command(port),
+                command(port, direction),
                 cancel,
                 RUN_TIMEOUT,
                 STDOUT_LIMIT,
                 STDERR_LIMIT,
             )
             .await
-            .and_then(parse_output)
+            .and_then(|captured| parse_directed_output(captured, direction))
         }
     })?;
     if cancel.load(Ordering::Acquire) {
@@ -406,21 +417,25 @@ pub fn run_live_loopback(
     Ok(result)
 }
 
-pub fn run_loopback(port: u16, cancel: &AtomicBool) -> Result<Stats, RunError> {
+pub fn run_loopback(
+    port: u16,
+    direction: Direction,
+    cancel: &AtomicBool,
+) -> Result<Stats, RunError> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RunError::Io)?;
     let stats = rt.block_on(async {
         capture(
-            command(port),
+            command(port, direction),
             cancel,
             RUN_TIMEOUT,
             STDOUT_LIMIT,
             STDERR_LIMIT,
         )
         .await
-        .and_then(parse_output)
+        .and_then(|captured| parse_directed_output(captured, direction))
     })?;
     if cancel.load(Ordering::Acquire) {
         return Err(RunError::Cancelled);
@@ -469,7 +484,7 @@ mod tests {
     }
     #[test]
     fn direct_loopback_arguments_are_bounded() {
-        let cmd = command(5201);
+        let cmd = command(5201, Direction::Upload);
         assert_eq!(cmd.as_std().get_program(), "iperf3");
         assert_eq!(
             cmd.as_std().get_args().collect::<Vec<_>>(),
@@ -487,6 +502,34 @@ mod tests {
                 "-J"
             ]
         );
+    }
+    #[test]
+    fn download_requests_reverse_only_and_retains_all_bounds() {
+        for streaming in [false, true] {
+            let cmd = command_mode(5201, Direction::Download, streaming);
+            let args = cmd.as_std().get_args().collect::<Vec<_>>();
+            assert_eq!(
+                &args[..11],
+                [
+                    "-c",
+                    "127.0.0.1",
+                    "-p",
+                    "5201",
+                    "-t",
+                    "2",
+                    "-P",
+                    "1",
+                    "-b",
+                    "10M",
+                    "-R"
+                ]
+            );
+            if streaming {
+                assert_eq!(&args[11..], ["--json-stream", "--forceflush"]);
+            } else {
+                assert_eq!(&args[11..], ["-J"]);
+            }
+        }
     }
     #[test]
     fn captures_both_pipes_and_rejects_overflow() {
@@ -707,7 +750,7 @@ mod tests {
         assert!(!supports_stream(b"--json-stream"));
         assert!(!supports_stream(b"--forceflush -J"));
         assert!(!supports_stream(b"\xff --json-stream --forceflush"));
-        let cmd = command_mode(5201, true);
+        let cmd = command_mode(5201, Direction::Upload, true);
         assert_eq!(
             cmd.as_std().get_args().collect::<Vec<_>>(),
             [
@@ -744,7 +787,7 @@ mod tests {
                 writer.write_all(b"{\"event\":\"end\",\"data\":{\"sum_sent\":{\"bits_per_second\":0,\"bytes\":0,\"seconds\":1}}}\n").await.unwrap();
                 writer.shutdown().await.unwrap();
             };
-            let (decoder,())=tokio::join!(read_stream(reader,&progress,&cancel),staged);
+            let (decoder,())=tokio::join!(read_stream(reader,&progress,&cancel, Direction::Upload),staged);
             let stats=decoder.unwrap().finish().unwrap();assert_eq!(stats.intervals,vec![0.0]);
         });
     }

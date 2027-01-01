@@ -21,22 +21,72 @@ impl From<serde_json::Error> for ParseError {
         Self::Json(err)
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    Upload,
+    Download,
+}
+impl Direction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Upload => "Upload",
+            Self::Download => "Download",
+        }
+    }
+    pub fn flow(self) -> &'static str {
+        match self {
+            Self::Upload => "client -> server",
+            Self::Download => "server -> client",
+        }
+    }
+}
+pub(crate) fn direction_from_start(
+    start: &serde_json::Value,
+) -> Result<Option<Direction>, ParseError> {
+    let Some(reverse) = start.get("test_start").and_then(|v| v.get("reverse")) else {
+        return Ok(None);
+    };
+    match reverse.as_u64() {
+        Some(0) => Ok(Some(Direction::Upload)),
+        Some(1) => Ok(Some(Direction::Download)),
+        _ => Err(ParseError::Invalid(
+            "start.test_start.reverse must be 0 or 1",
+        )),
+    }
+}
+pub(crate) fn check_direction(
+    actual: Option<Direction>,
+    expected: Direction,
+) -> Result<(), ParseError> {
+    if actual.is_some_and(|direction| direction != expected) {
+        Err(ParseError::Invalid(
+            "iperf3 direction does not match requested direction",
+        ))
+    } else {
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Offline,
-    Loopback(u16),
+    Loopback(u16, Direction),
 }
 impl Source {
     pub fn label(self) -> String {
         match self {
             Self::Offline => "OFFLINE FIXTURE (not a live measurement)".into(),
-            Self::Loopback(port) => format!("LIVE LOOPBACK (127.0.0.1:{port}, not internet speed)"),
+            Self::Loopback(port, direction) => format!(
+                "LIVE LOOPBACK (127.0.0.1:{port}, not internet speed) | {}",
+                direction.label()
+            ),
         }
     }
 }
 #[derive(Debug, PartialEq)]
 pub struct Stats {
     pub mbps: f64,
+    pub direction: Option<Direction>,
     pub bytes: u64,
     pub seconds: f64,
     pub rtt_ms: Option<f64>,
@@ -56,7 +106,19 @@ impl Stats {
     pub fn summary(&self, source: Source) -> String {
         format!(
             "{}\nThroughput: {:.2} Mbps\nRTT: {}\nBytes: {}\nDuration: {:.2} s\nRetransmits: {}\nIntervals: {}\n",
-            source.label(),
+            match source {
+                Source::Offline => format!(
+                    "{}\nDirection: {}",
+                    source.label(),
+                    self.direction.map_or("unspecified", Direction::label)
+                ),
+                Source::Loopback(_, direction) => format!(
+                    "{}\nDirection: {} ({}) | sender summary; client intervals",
+                    source.label(),
+                    direction.label(),
+                    direction.flow()
+                ),
+            },
             self.mbps,
             self.rtt_text(),
             self.bytes,
@@ -68,6 +130,8 @@ impl Stats {
 }
 #[derive(Deserialize)]
 struct Raw {
+    #[serde(default)]
+    start: serde_json::Value,
     end: End,
     intervals: Vec<Interval>,
 }
@@ -120,7 +184,9 @@ pub fn parse(input: &[u8]) -> Result<Stats, ParseError> {
         .map(|row| rate(row.sum.bits_per_second))
         .collect::<Result<Vec<_>, _>>()?;
     let indices = (1..=intervals.len()).collect();
-    stats_from_end(raw.end, intervals, indices)
+    let mut stats = stats_from_end(raw.end, intervals, indices)?;
+    stats.direction = direction_from_start(&raw.start)?;
+    Ok(stats)
 }
 
 pub(crate) fn stats_from_end(
@@ -148,6 +214,7 @@ pub(crate) fn stats_from_end(
     }
     Ok(Stats {
         mbps: rate(sent.bits_per_second)?,
+        direction: None,
         bytes: sent.bytes,
         seconds: sent.seconds,
         rtt_ms,
@@ -179,6 +246,32 @@ mod tests {
         assert_eq!(s.rtt_ms, None);
         assert_eq!(s.retransmits, None);
         assert_eq!(s.intervals, vec![0.0]);
+    }
+    #[test]
+    fn reverse_metadata_is_optional_strict_and_direction_checked() {
+        assert_eq!(parse(FIXTURE).unwrap().direction, None);
+        let mut fixture: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+        for (reverse, direction) in [(0, Direction::Upload), (1, Direction::Download)] {
+            fixture["start"] = serde_json::json!({"test_start":{"reverse":reverse}});
+            let stats = parse(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+            assert_eq!(stats.direction, Some(direction));
+            assert!(check_direction(stats.direction, direction).is_ok());
+            let other = if reverse == 0 {
+                Direction::Download
+            } else {
+                Direction::Upload
+            };
+            assert!(check_direction(stats.direction, other).is_err());
+        }
+        for bad in [
+            serde_json::json!(2),
+            serde_json::json!("1"),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ] {
+            fixture["start"]["test_start"]["reverse"] = bad;
+            assert!(parse(&serde_json::to_vec(&fixture).unwrap()).is_err());
+        }
     }
     #[test]
     fn receiver_rtt_fallback() {

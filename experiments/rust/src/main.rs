@@ -3,6 +3,7 @@ mod parser;
 mod runner;
 mod stream;
 mod ui;
+use parser::Direction;
 use std::{
     env,
     ffi::OsString,
@@ -17,14 +18,21 @@ use std::{
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--plain]\n       speedra-rust --help | --version\nInteractive selection needs a TTY. No network traffic until explicit start.";
+const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download] [--plain]\n       speedra-rust --help | --version\nInteractive selection needs a TTY. No network traffic until explicit start.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Interactive,
     Help,
     Version,
-    Fixture { path: OsString, plain: bool },
-    Loopback { port: u16, plain: bool },
+    Fixture {
+        path: OsString,
+        plain: bool,
+    },
+    Loopback {
+        port: u16,
+        plain: bool,
+        direction: Direction,
+    },
 }
 fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
     match args {
@@ -40,14 +48,26 @@ fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
             path: path.clone(),
             plain: true,
         }),
-        [flag, port] if flag == "--loopback" => Ok(Mode::Loopback {
-            port: parse_port(port)?,
-            plain: false,
-        }),
-        [flag, port, plain] if flag == "--loopback" && plain == "--plain" => Ok(Mode::Loopback {
-            port: parse_port(port)?,
-            plain: true,
-        }),
+        [flag, port, options @ ..] if flag == "--loopback" => {
+            let (direction, plain) = match options {
+                [] => (Direction::Upload, false),
+                [flag] if flag == "--plain" => (Direction::Upload, true),
+                [flag] if flag == "--upload" => (Direction::Upload, false),
+                [flag] if flag == "--download" => (Direction::Download, false),
+                [flag, plain] if flag == "--upload" && plain == "--plain" => {
+                    (Direction::Upload, true)
+                }
+                [flag, plain] if flag == "--download" && plain == "--plain" => {
+                    (Direction::Download, true)
+                }
+                _ => return Err(USAGE),
+            };
+            Ok(Mode::Loopback {
+                port: parse_port(port)?,
+                plain,
+                direction,
+            })
+        }
         _ => Err(USAGE),
     }
 }
@@ -112,7 +132,11 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
                 ui::run(stats)?;
             }
         }
-        Mode::Loopback { port, plain } => {
+        Mode::Loopback {
+            port,
+            plain,
+            direction,
+        } => {
             if !plain {
                 require_tty()?;
             }
@@ -120,18 +144,19 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             if plain {
                 let _ = writeln!(
                     io::stderr(),
-                    "Running iperf3 on 127.0.0.1:{port} (local only; Ctrl-C cancels)"
+                    "Running iperf3 on 127.0.0.1:{port} ({}, local only; Ctrl-C cancels)",
+                    direction.label()
                 );
-                let stats = runner::run_loopback(port, &cancel)?;
+                let stats = runner::run_loopback(port, direction, &cancel)?;
                 if cancel.load(Ordering::Acquire) {
                     return Err(runner::RunError::Cancelled.into());
                 }
                 write_output(
                     io::stdout().lock(),
-                    &stats.summary(parser::Source::Loopback(port)),
+                    &stats.summary(parser::Source::Loopback(port, direction)),
                 )?;
             } else {
-                ui::run_loopback(port, cancel)?;
+                ui::run_loopback(port, direction, cancel)?;
             }
         }
     }
@@ -189,9 +214,20 @@ mod tests {
             parse_cli(&args(&["--loopback", "5201", "--plain"])),
             Ok(Mode::Loopback {
                 port: 5201,
-                plain: true
+                plain: true,
+                direction: Direction::Upload
             })
         );
+        assert_eq!(
+            parse_cli(&args(&["--loopback", "5201", "--download", "--plain"])),
+            Ok(Mode::Loopback {
+                port: 5201,
+                plain: true,
+                direction: Direction::Download
+            })
+        );
+        assert!(parse_cli(&args(&["--loopback", "5201", "--download", "--upload"])).is_err());
+        assert!(parse_cli(&args(&["--fixture", "local.json", "--download"])).is_err());
         assert!(parse_cli(&args(&["--loopback", "0"])).is_err());
         assert!(parse_cli(&args(&["--loopback", "65536"])).is_err());
         assert!(parse_cli(&args(&["--loopback", "example.com"])).is_err());

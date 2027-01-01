@@ -44,8 +44,8 @@ def server():
         proc.communicate(timeout=2)
 
 
-def command(port, plain=False):
-    return [binary, "--loopback", str(port)] + (["--plain"] if plain else [])
+def command(port, plain=False, download=False):
+    return [binary, "--loopback", str(port)] + (["--download"] if download else []) + (["--plain"] if plain else [])
 
 
 def drain(fd):
@@ -65,11 +65,11 @@ def drain(fd):
     return bytes(out)
 
 
-def terminal(port, cancel):
+def terminal(port, cancel, download=False):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
-        os.execv(binary, command(port))
+        os.execv(binary, command(port, download=download))
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     os.set_blocking(fd, False)
     out, sent, status = b"", False, None
@@ -101,6 +101,7 @@ def terminal(port, cancel):
             assert b"Throughput" not in out, "cancelled test published a result"
         else:
             assert status == 0, repr(out[-1500:])
+            assert (b"Download" if download else b"Upload") in out
             # iperf3 3.18 has both capabilities; older versions are final-only.
             help_text = subprocess.run(["iperf3", "--help"], capture_output=True, timeout=3).stdout.split()
             if b"--json-stream" in help_text and b"--forceflush" in help_text:
@@ -145,9 +146,9 @@ def menu_repeat(closed_port, first_port, second_port):
         assert b"Throughput" not in cancelled
         # Returning to the menu implies the worker has been joined; repeat
         # against a fresh owned one-off server, never the cancelled result.
-        os.write(fd, b"\x15" + str(second_port).encode() + b"\r")
+        os.write(fd, b"\x1b[C\x15" + str(second_port).encode() + b"\r")
         completed = await_menu_screen(fd, lambda b: b"Throughput" in b and b"chart" in b, "second live result")
-        assert b"OFFLINE FIXTURE" not in completed
+        assert b"OFFLINE FIXTURE" not in completed and b"Download" in completed
         os.write(fd, b"\x1b")
         await_menu_screen(fd, lambda b: b"Choose" in b and b"mode" in b, "results back to menu")
         os.write(fd, b"q")
@@ -170,6 +171,12 @@ with server() as port:
     assert b"LIVE LOOPBACK" in result.stdout and b"Throughput:" in result.stdout
     assert b"OFFLINE FIXTURE" not in result.stdout
     print(result.stdout.decode().strip())
+with server() as port:
+    result = subprocess.run(command(port, True, True), capture_output=True, timeout=12)
+    assert result.returncode == 0 and b"Download (server -> client)" in result.stdout, (result.stderr, result.stdout)
+    print(result.stdout.decode().strip())
+with server() as port:
+    terminal(port, cancel=False, download=True)
 with server() as port:
     terminal(port, cancel=False)
 with server() as port:
