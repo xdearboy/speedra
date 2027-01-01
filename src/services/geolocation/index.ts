@@ -28,10 +28,10 @@ async function batchLookup(
 
   if (ips.length === 0) return result;
 
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
 
+  try {
     const response = await fetch(
       'http://ip-api.com/batch?fields=status,query,lat,lon,city,country,countryCode,isp,org,as',
       {
@@ -41,8 +41,6 @@ async function batchLookup(
         signal: controller.signal,
       }
     );
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) return result;
 
@@ -75,7 +73,11 @@ async function batchLookup(
 
       result.set(ip, { location, asn });
     }
-  } catch {}
+  } catch {
+    // Return any results already collected.
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   return result;
 }

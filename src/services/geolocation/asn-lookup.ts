@@ -12,15 +12,13 @@ interface IpApiResponse {
 }
 
 export async function lookupASN(ip: string): Promise<ASNInfo | null> {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
 
+  try {
     const response = await fetch(`http://ip-api.com/json/${ip}?fields=status,isp,org,as`, {
       signal: controller.signal,
     });
-
-    clearTimeout(timeoutId);
 
     if (!response.ok) return null;
 
@@ -47,5 +45,7 @@ export async function lookupASN(ip: string): Promise<ASNInfo | null> {
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
