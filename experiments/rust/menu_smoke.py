@@ -64,15 +64,29 @@ def run_menu(args, path, sentinel, full):
     os.set_blocking(fd, False)
     status = None
     try:
-        await_screen(fd, menu_markers, "initial menu")
+        initial = await_screen(fd, lambda b: menu_markers(b) and b"\x1b[?2004h" in b, "initial menu and paste enable")
+        assert b"\x1b[?2004h" in initial
         assert not sentinel.exists(), "opening menu started a network process"
         if full:
+            os.write(fd, b"\x1b[200~offline\n\x1b[201~")  # paste outside port field
+            ignored = await_screen(fd, lambda b: b"Paste" in b and b"ignored" in b, "offline paste ignored")
+            assert b"Throughput" not in ignored
             os.write(fd, b"\x1b[B\x150\r")  # choose local, Ctrl-U, invalid 0, Enter
             await_screen(fd, lambda b: b"65535" in b, "invalid port validation")
             assert not sentinel.exists(), "invalid port launched iperf3"
-            os.write(fd, b"\x151234")       # change port, do not Enter
+            os.write(fd, b"\x151a2\r")     # invalid char followed by a digit, then Enter
+            await_screen(fd, lambda b: b"65535" in b or b"Invalid" in b, "invalid edit latch")
             time.sleep(0.15)
-            assert not sentinel.exists(), "editing port launched iperf3"
+            assert not sentinel.exists(), "invalid edit silently normalized into a runnable port"
+            os.write(fd, b"\x15\x1b[200~5201\r\n\x1b[201~")  # multiline bracketed paste
+            await_screen(fd, lambda b: b"Paste" in b and b"rejected" in b, "multiline paste rejection")
+            os.write(fd,b"\r")
+            time.sleep(0.15)
+            assert not sentinel.exists(), "multiline paste or latched Enter launched iperf3"
+            os.write(fd, b"\x15\x1b[200~1234\x1b[201~")  # valid replacement edit only
+            await_screen(fd, lambda b: b"pasted" in b, "valid paste edit")
+            time.sleep(0.15)
+            assert not sentinel.exists(), "valid paste without explicit Enter launched iperf3"
             os.write(fd, b"\x1b[A\r")       # select offline then Enter
             await_screen(fd, offline_markers, "offline results")
             os.write(fd, b"\x1b")
@@ -82,7 +96,7 @@ def run_menu(args, path, sentinel, full):
             os.write(fd, b"\x1b")
             await_screen(fd, menu_markers, "second back to menu")
         os.write(fd, b"q")
-        out = await_screen(fd, lambda b: b"\x1b[?1049l" in b, "terminal restoration")
+        out = await_screen(fd, lambda b: b"\x1b[?1049l" in b and b"\x1b[?2004l" in b, "terminal and paste restoration")
         _, status = os.waitpid(pid, 0)
         assert status == 0, (status, out)
         assert not sentinel.exists(), "offline/menu flow launched iperf3"
@@ -109,4 +123,4 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not sentinel.exists()
     run_menu([], path, sentinel, True)
     run_menu(["--interactive"], path, sentinel, False)
-print("Interactive menu, strict port edit, offline repeat and terminal restoration passed without launching iperf3.")
+print("Interactive menu, strict typed/paste edits, offline repeat and terminal restoration passed without launching iperf3.")

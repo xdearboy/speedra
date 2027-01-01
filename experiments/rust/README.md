@@ -36,7 +36,13 @@ The default or explicit `--interactive` entry opens a TTY-only selection
 menu. Choose Offline demo (bundled recorded fixture, no process or network)
 or Own loopback (literal IPv4 127.0.0.1 only); nothing starts until Enter.
 Up/Down/Tab switches the selection, and on loopback the port field accepts
-only ASCII digits 1–65535 (Backspace deletes, Ctrl-U clears). Enter validates
+only ASCII digits 1–65535 (Backspace deletes, Ctrl-U clears). Invalid input
+stays rejected until Backspace or Ctrl-U; a later digit cannot silently turn
+an invalid edit into a valid port. On terminals that support bracketed paste,
+pasting a complete valid port replaces the field but never starts a test.
+Malformed/multiline pastes are rejected as a whole; the setting is restored
+on exit. Terminals without bracketed paste cannot distinguish raw pasted
+newlines from Enter, so type the port manually there. Enter validates
 and starts the selected test. Esc from results returns to the menu; Esc from
 an active loopback test cancels and waits for cleanup before returning to the
 menu. q or Ctrl-C quits the interactive session, cancelling and reaping any

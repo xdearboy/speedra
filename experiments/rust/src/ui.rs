@@ -5,7 +5,10 @@ use crate::{
 };
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -305,11 +308,19 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let guard = Self;
         execute!(stdout(), EnterAlternateScreen)?;
+        // Crossterm's legacy Windows backend explicitly returns Unsupported.
+        // Preserve the typed-key workflow there instead of failing to open TUI.
+        if let Err(err) = execute!(stdout(), EnableBracketedPaste)
+            && err.kind() != io::ErrorKind::Unsupported
+        {
+            return Err(err);
+        }
         Ok(guard)
     }
 }
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(stdout(), DisableBracketedPaste);
         let _ = execute!(stdout(), LeaveAlternateScreen, Show);
         let _ = disable_raw_mode();
     }
@@ -516,10 +527,7 @@ pub fn interactive(signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Er
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        match menu.key(key) {
+        match menu.event(event::read()?) {
             Action::None => {}
             Action::Quit => return Ok(()),
             Action::Offline => {

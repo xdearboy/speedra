@@ -1,5 +1,5 @@
 //! Interactive start reducer. Selecting or editing never launches a process.
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
@@ -52,6 +52,28 @@ impl Menu {
         self.notice = text.into();
     }
 
+    pub fn event(&mut self, event: Event) -> Action {
+        match event {
+            Event::Key(key) => self.key(key),
+            Event::Paste(text) => {
+                // Paste is one edit operation, never a sequence of keys or Enter.
+                if self.choice == Choice::Loopback {
+                    if !self.invalid_edit && parse_port(&text).is_some() {
+                        self.port = text;
+                        self.notice("Port pasted. Review it and press Enter to start.");
+                    } else {
+                        self.invalid_edit = true;
+                        self.notice("Paste rejected. Backspace or Ctrl-U to edit; Enter never clears invalid input.");
+                    }
+                } else {
+                    self.notice("Paste ignored; select loopback to edit its port.");
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind != KeyEventKind::Press {
             return Action::None;
@@ -101,13 +123,15 @@ impl Menu {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if c.is_ascii_digit() && self.port.len() < 5 {
+                if self.invalid_edit {
+                    // Do not normalize 1a2 to 12, even if the latest key is a digit.
+                    self.notice("Invalid edit; Backspace or Ctrl-U before Enter.");
+                } else if c.is_ascii_digit() && self.port.len() < 5 {
                     self.port.push(c);
-                    self.invalid_edit = false;
                     self.notice.clear();
                 } else {
                     self.invalid_edit = true;
-                    self.notice("Only 1-5 ASCII digits; edit the port before Enter.");
+                    self.notice("Only 1-5 ASCII digits; Backspace or Ctrl-U to edit.");
                 }
             }
             _ => {}
@@ -257,5 +281,56 @@ mod tests {
             .collect();
         assert!(text.contains("> Own loopback"));
         assert!(text.contains("Cancelled; no result"));
+    }
+    #[test]
+    fn invalid_typed_input_stays_latched_until_explicit_correction() {
+        let mut menu = Menu::default();
+        menu.key(key(KeyCode::Down));
+        menu.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in "1a2".chars() {
+            assert_eq!(menu.key(key(KeyCode::Char(c))), Action::None);
+        }
+        assert_eq!(menu.port, "1");
+        assert!(menu.invalid_edit);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        menu.key(key(KeyCode::Up));
+        menu.key(key(KeyCode::Down));
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        menu.key(key(KeyCode::Backspace));
+        assert!(!menu.invalid_edit);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        menu.key(key(KeyCode::Char('7')));
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(7));
+    }
+    #[test]
+    fn bracketed_paste_is_atomic_port_edit_only_and_cannot_start() {
+        let mut menu = Menu::default();
+        assert_eq!(menu.event(Event::Paste("5201\n".into())), Action::None);
+        assert_eq!(menu.choice, Choice::Offline);
+        menu.key(key(KeyCode::Down));
+        assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
+        assert_eq!(menu.port, "1234");
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Loopback(1234));
+        for invalid in [
+            "1a2",
+            "1\n2",
+            "5201\r\n",
+            " 5201",
+            "65536",
+            "0",
+            "",
+            "５２０１",
+        ] {
+            assert_eq!(menu.event(Event::Paste(invalid.into())), Action::None);
+            assert!(menu.invalid_edit);
+            assert_eq!(menu.port, "1234");
+            assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+            assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
+            assert!(menu.invalid_edit);
+            assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+            menu.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
+            assert!(!menu.invalid_edit);
+        }
     }
 }
