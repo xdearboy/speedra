@@ -233,6 +233,34 @@ duplicates and capacity skips are counted. Preview is read-only and apply
 runs only when explicitly selected. Old external-server configuration is
 deliberately not imported into this local-only experiment.
 
+## Native experimental CI
+
+The independent workflow `.github/workflows/rust-lab-ci.yml` runs only on
+relevant pushes to `experiment/rust-v2`. It checks GitHub-hosted Linux x64,
+macOS ARM64, and Windows x64 runner hosts and builds/tests the corresponding
+native targets with the pinned Rust toolchain. It runs format, locked Clippy,
+locked unit tests, locked release build, and the portable offline CLI/profile
+smoke. Actions are full-SHA pinned; checkout permissions are read-only and
+the workflow does not publish artifacts/packages/releases, install iperf3,
+or run a live network measurement. Existing TypeScript workflows remain
+separate and unchanged.
+
+To run the portable smoke on a matching native host, replace the target with
+your host triple (Linux example):
+
+```sh
+cargo build --locked --release --target x86_64-unknown-linux-gnu
+python3 portable_smoke.py --target x86_64-unknown-linux-gnu
+```
+
+The script verifies the Rust host/native architecture and exercises redirected
+fixture output, temporary profile paths, Unicode, validation, and explicit
+non-networking import on each platform. Existing PTY scripts are optional
+Unix-only checks, not part of this matrix. A green native Windows CI does
+not establish interactive ConPTY behavior; a green native macOS build does
+not establish a live iperf3 test. Check actual run results per platform before
+claiming support.
+
 ## Validation and limitations
 
 Parser tests cover fractional/zero bandwidth, optional RTT/receiver fallback,

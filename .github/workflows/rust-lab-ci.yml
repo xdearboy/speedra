@@ -1,0 +1,68 @@
+name: Rust lab native CI
+
+on:
+  push:
+    branches:
+      - experiment/rust-v2
+    paths:
+      - 'experiments/rust/**'
+      - '.github/workflows/rust-lab-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-lab-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.label }}
+    if: github.ref == 'refs/heads/experiment/rust-v2'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - label: macOS ARM64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - label: Windows x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+        working-directory: experiments/rust
+    steps:
+      - name: Checkout experiment
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Python for portable offline smoke
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install pinned Rust and verify native host
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          toolchain="$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy
+          rustc -vV
+          python -c 'import os, subprocess; info = subprocess.check_output(["rustc", "-vV"], text=True); host = next(line[6:] for line in info.splitlines() if line.startswith("host: ")); assert host == os.environ["EXPECTED_TARGET"], (host, os.environ["EXPECTED_TARGET"])'
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy (native)
+        run: cargo clippy --locked --all-targets --target "${{ matrix.target }}" -- -D warnings
+      - name: Unit tests (native)
+        run: cargo test --locked --target "${{ matrix.target }}"
+      - name: Release binary (native)
+        run: cargo build --locked --release --target "${{ matrix.target }}"
+      - name: Portable offline CLI smoke
+        run: python portable_smoke.py --target "${{ matrix.target }}"
