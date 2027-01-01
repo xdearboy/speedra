@@ -59,6 +59,8 @@ def run_menu(args, path, sentinel, full):
         os.environ["TERM"] = "xterm-256color"
         os.environ["PATH"] = str(path)
         os.environ["SPEEDRA_MENU_SENTINEL"] = str(sentinel)
+        for key in ["HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA", "USERPROFILE"]:
+            os.environ[key] = str(path / key)
         os.execv(binary, [binary, *args])
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     os.set_blocking(fd, False)
@@ -117,6 +119,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fake.write_text(f"#!{sys.executable}\nimport os\nfrom pathlib import Path\nPath(os.environ['SPEEDRA_MENU_SENTINEL']).touch()\nraise SystemExit(7)\n")
     fake.chmod(0o700)
     env = dict(os.environ, PATH=str(path), SPEEDRA_MENU_SENTINEL=str(sentinel))
+    env.update({key:str(path / key) for key in ["HOME","XDG_CONFIG_HOME","LOCALAPPDATA","USERPROFILE"]})
     for args in ([], ["--interactive"]):
         result = subprocess.run([binary, *args], env=env, capture_output=True, timeout=3)
         assert result.returncode != 0 and b"TTY" in result.stderr, result.stderr

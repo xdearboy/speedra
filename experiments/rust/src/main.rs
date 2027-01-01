@@ -19,11 +19,12 @@ use std::{
 };
 const MAX_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 const VERSION: &str = "Speedra 2.0 Rust prototype (0.1.0)";
-const USAGE: &str = "Usage: speedra-rust [--interactive]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain]\n       speedra-rust --help | --version\nProfiles: --profiles [--profile-file FILE] list|save|select|import-preview|import-apply.\nInteractive selection needs a TTY. No network traffic until explicit start.";
+const USAGE: &str = "Usage: speedra-rust [--interactive [--profile-file FILE]]\n       speedra-rust --fixture FILE [--plain]\n       speedra-rust --loopback PORT [--upload|--download|--both] [--plain]\n       speedra-rust --help | --version\nProfiles: --profiles [--profile-file FILE] list|save|select|import-preview|import-apply.\nInteractive selection needs a TTY. No network traffic until explicit start.";
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Profiles(profiles::Command),
     Interactive,
+    InteractiveProfiles(OsString),
     Help,
     Version,
     Fixture {
@@ -45,6 +46,11 @@ fn parse_cli(args: &[OsString]) -> Result<Mode, &'static str> {
         [flag, rest @ ..] if flag == "--profiles" => Ok(Mode::Profiles(profiles::parse(rest)?)),
         [] => Ok(Mode::Interactive),
         [flag] if flag == "--interactive" => Ok(Mode::Interactive),
+        [flag, profile, path]
+            if flag == "--interactive" && profile == "--profile-file" && !path.is_empty() =>
+        {
+            Ok(Mode::InteractiveProfiles(path.clone()))
+        }
         [flag] if flag == "--help" => Ok(Mode::Help),
         [flag] if flag == "--version" => Ok(Mode::Version),
         [flag, path] if flag == "--fixture" => Ok(Mode::Fixture {
@@ -135,7 +141,11 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         Mode::Profiles(cmd) => write_output(io::stdout().lock(), &profiles::run(cmd)?)?,
         Mode::Interactive => {
             require_tty()?;
-            ui::interactive(signal_flag()?)?;
+            ui::interactive(signal_flag()?, None)?;
+        }
+        Mode::InteractiveProfiles(path) => {
+            require_tty()?;
+            ui::interactive(signal_flag()?, Some(Path::new(&path)))?;
         }
         Mode::Help => write_output(io::stdout().lock(), &format!("{USAGE}\n"))?,
         Mode::Version => write_output(io::stdout().lock(), &format!("{VERSION}\n"))?,
@@ -229,6 +239,13 @@ mod tests {
         let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(parse_cli(&args(&[])), Ok(Mode::Interactive));
         assert_eq!(parse_cli(&args(&["--interactive"])), Ok(Mode::Interactive));
+        assert_eq!(
+            parse_cli(&args(&["--interactive", "--profile-file", "temp.json"])),
+            Ok(Mode::InteractiveProfiles("temp.json".into()))
+        );
+        assert!(parse_cli(&args(&["--interactive", "--profile-file", ""])).is_err());
+        assert!(parse_cli(&args(&["--fixture", "x", "--profile-file", "temp.json"])).is_err());
+        assert!(parse_cli(&args(&["--profiles", "--profile-file", "", "list"])).is_err());
         assert!(parse_cli(&args(&["--interactive", "--plain"])).is_err());
         assert_eq!(parse_cli(&args(&["--help"])), Ok(Mode::Help));
         assert_eq!(parse_cli(&args(&["--version"])), Ok(Mode::Version));

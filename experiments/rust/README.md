@@ -156,12 +156,28 @@ servers (Python 3 on Linux/macOS, iperf3 installed):
 python3 loopback_smoke.py      # includes menu cancel/repeat, dual/partial and dual PTY
 ```
 
-## Local profile persistence (CLI only)
+## Saved local profiles (CLI and read-only TUI picker)
 
-Profiles are maintained independently of v1 and the interactive menu. No
-profile operation launches iperf3, opens a connection, does DNS, or
-automatically starts any test. Select prints a local port for a separate,
-explicit `--loopback` command, and does not change application state.
+Profiles are maintained independently of v1. Profile management (save/import)
+remains explicit CLI-only; the interactive menu reads a validated snapshot
+and never writes configuration. No profile operation launches iperf3,
+opens a connection, does DNS, or automatically starts any test. CLI select
+prints a local port for a separate, explicit `--loopback` command.
+
+In the menu, press **F2** to view the read-only saved local profiles;
+Up/Down and PageUp/PageDown navigate, Home/End reach the boundaries,
+Space applies the highlighted profile to Own loopback, and Esc returns
+without changing the menu. Enter inside the picker is deliberately a
+no-op. A second, separate Enter in the main menu starts the test using its
+existing Upload/Download/Both selection. Default Offline is unchanged.
+Manual port editing clears the displayed profile name. The picker clips
+long names and provides paging; resize to at least 40×12 for menu/picker.
+A malformed/unreadable store shows a bounded generic warning and leaves
+manual mode available, without exposing raw config or path contents.
+The profile snapshot is loaded only when entering the TTY interactive path
+(not help/version/fixture/plain/direct loopback). For an explicit alternate
+file use `--interactive --profile-file FILE`; selection does not persist
+anything. The v1 source is never loaded automatically.
 
 ```sh
 ./target/release/speedra-rust --profiles list
@@ -172,6 +188,8 @@ explicit `--loopback` command, and does not change application state.
 # Explicit alternate file, useful for isolated testing:
 ./target/release/speedra-rust --profiles --profile-file /tmp/speedra-test/profiles.json list
 python3 profiles_smoke.py
+./target/release/speedra-rust --interactive --profile-file /tmp/speedra-test/profiles.json
+python3 profile_picker_smoke.py
 ```
 
 Default paths are separate Rust-owned `speedra-rust/profiles.json` under:
@@ -230,7 +248,7 @@ ordering, finite rates, omitted indices, stream/line/sample caps, nonzero exits
 and error events. A staged fake executable smoke checks a zero interval chart
 before final results, cancellation, errors and pre-probed classic fallback.
 
-The experiment does not yet include a interactive profile selection, external server registry, geolocation,
+The experiment does not yet include in-menu profile editing, an external server registry, geolocation,
 install tooling, external
 measurements, release or deployments. Only Linux x86-64 with iperf3 3.18 was
 exercised for the live local path. Do not compare this small prototype's startup or binary size with the

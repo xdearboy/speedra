@@ -884,10 +884,15 @@ pub fn run_both(port: u16, signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::e
     }
 }
 
-pub fn interactive(signal: Arc<AtomicBool>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn interactive(
+    signal: Arc<AtomicBool>,
+    profile_file: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Caller has already validated TTY. Configuration is read-only and a
+    // malformed/unavailable store cannot prevent manual local tests.
+    let mut menu = Menu::with_profiles(crate::profiles::read_menu(profile_file));
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut menu = Menu::default();
     loop {
         if signal.load(Ordering::Acquire) {
             return Ok(());

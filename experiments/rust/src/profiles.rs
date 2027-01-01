@@ -56,9 +56,9 @@ fn resolve_path(
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-    port: u16,
-    name: String,
+pub(crate) struct Profile {
+    pub(crate) port: u16,
+    pub(crate) name: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -350,7 +350,9 @@ fn parse_port(port: &OsStr) -> std::result::Result<u16, &'static str> {
 }
 pub fn parse(args: &[OsString]) -> std::result::Result<Command, &'static str> {
     let (path, rest) = match args {
-        [flag, path, rest @ ..] if flag == "--profile-file" => (Some(PathBuf::from(path)), rest),
+        [flag, path, rest @ ..] if flag == "--profile-file" && !path.is_empty() => {
+            (Some(PathBuf::from(path)), rest)
+        }
         _ => (None, args),
     };
     let op = match rest {
@@ -374,6 +376,15 @@ pub fn parse(args: &[OsString]) -> std::result::Result<Command, &'static str> {
     };
     Ok(Command { path, op })
 }
+/// Validated, read-only snapshot loaded only by the TTY menu.
+pub(crate) fn read_menu(path: Option<&Path>) -> Result<Vec<Profile>> {
+    let path = match path {
+        Some(path) => path.to_owned(),
+        None => resolve_path(Platform::current()?, |key| env::var_os(key))?,
+    };
+    Ok(load(&path)?.0.profiles)
+}
+
 fn profile_line(p: &Profile) -> String {
     format!("127.0.0.1:{}  {}\n", p.port, p.name)
 }

@@ -1,5 +1,5 @@
 //! Interactive start reducer. Selecting or editing never launches a process.
-use crate::parser::Direction;
+use crate::{parser::Direction, profiles::Profile};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -31,6 +31,12 @@ pub fn parse_port(text: &str) -> Option<u16> {
         .filter(|port| *port != 0)
 }
 
+#[derive(Debug)]
+struct Picker {
+    selected: usize,
+    page_size: usize,
+}
+
 pub struct Menu {
     choice: Choice,
     direction: Direction,
@@ -38,6 +44,10 @@ pub struct Menu {
     port: String,
     invalid_edit: bool,
     notice: String,
+    profiles: Vec<Profile>,
+    profile_warning: bool,
+    picker: Option<Picker>,
+    selected_name: Option<String>,
 }
 
 impl Default for Menu {
@@ -49,21 +59,176 @@ impl Default for Menu {
             port: "5201".into(),
             invalid_edit: false,
             notice: String::new(),
+            profiles: Vec::new(),
+            profile_warning: false,
+            picker: None,
+            selected_name: None,
         }
     }
 }
 
+fn clip(name: &str, width: usize) -> String {
+    if Line::from(name).width() <= width {
+        return name.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in name.chars() {
+        out.push(ch);
+        if Line::from(out.as_str()).width() >= width {
+            out.pop();
+            break;
+        }
+    }
+    out.push('…');
+    out
+}
+
 impl Menu {
+    pub fn with_profiles(profiles: Result<Vec<Profile>, Box<dyn std::error::Error>>) -> Self {
+        match profiles {
+            Ok(profiles) => Self {
+                profiles,
+                ..Self::default()
+            },
+            // Never render the error string, path or raw configuration.
+            Err(_) => Self {
+                profile_warning: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) -> Action {
+        let picker = self.picker.as_mut().expect("picker is open");
+        let last = self.profiles.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => self.picker = None, // no change to main selection/port
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down => picker.selected = (picker.selected + 1).min(last),
+            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(picker.page_size),
+            KeyCode::PageDown => picker.selected = (picker.selected + picker.page_size).min(last),
+            KeyCode::Home => picker.selected = 0,
+            KeyCode::End => picker.selected = last,
+            KeyCode::Char(' ') if key.modifiers == KeyModifiers::NONE => {
+                if let Some(profile) = self.profiles.get(picker.selected) {
+                    self.port = profile.port.to_string();
+                    self.selected_name = Some(profile.name.clone());
+                    self.choice = Choice::Loopback;
+                    self.invalid_edit = false;
+                    self.notice("Profile applied. Enter starts the test.");
+                    self.picker = None;
+                }
+            }
+            // Enter intentionally does not apply or launch anything.
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn draw_picker(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        if area.width < 40 || area.height < 12 {
+            frame.render_widget(
+                Paragraph::new("Resize to 40x12 | Esc back").wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
+        let [title, subtitle, list, status, help] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+        ])
+        .areas(area);
+        let highlight = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let muted = Style::default().fg(Color::DarkGray);
+        frame.render_widget(
+            Paragraph::new("SAVED LOCAL PROFILES").style(highlight),
+            title,
+        );
+        frame.render_widget(Paragraph::new("127.0.0.1 only | read-only"), subtitle);
+        let picker = self.picker.as_mut().expect("picker is open");
+        picker.page_size = usize::from(list.height).max(1);
+        picker.selected = picker.selected.min(self.profiles.len().saturating_sub(1));
+        let page = picker.selected / picker.page_size;
+        let start = page * picker.page_size;
+        let total_pages = self.profiles.len().div_ceil(picker.page_size).max(1);
+        let mut lines: Vec<Line<'static>> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(picker.page_size)
+            .map(|(index, profile)| {
+                let prefix = format!(
+                    "{} {:>5}  ",
+                    if index == picker.selected { ">" } else { " " },
+                    profile.port
+                );
+                let name = clip(
+                    &profile.name,
+                    usize::from(list.width).saturating_sub(Line::from(prefix.as_str()).width()),
+                );
+                let label = format!("{prefix}{name}");
+                if index == picker.selected {
+                    Line::styled(label, highlight)
+                } else {
+                    Line::from(label)
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(Line::from(if self.profile_warning {
+                "Profiles unavailable; manual mode."
+            } else {
+                "No saved profiles."
+            }));
+        }
+        frame.render_widget(Paragraph::new(lines), list);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Page {}/{} | {} saved",
+                page + 1,
+                total_pages,
+                self.profiles.len()
+            ))
+            .style(muted),
+            status,
+        );
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("Up/Down/PgUp/PgDn | Space: apply"),
+                Line::from("Esc: back | Enter never starts"),
+            ])
+            .style(muted),
+            help,
+        );
+    }
+
     pub fn notice(&mut self, text: impl Into<String>) {
         self.notice = text.into();
     }
 
     pub fn event(&mut self, event: Event) -> Action {
+        if self.picker.is_some() {
+            return match event {
+                Event::Key(key) => self.key(key),
+                _ => Action::None, // paste/resize/other input cannot apply or launch
+            };
+        }
         match event {
             Event::Key(key) => self.key(key),
             Event::Paste(text) => {
                 // Paste is one edit operation, never a sequence of keys or Enter.
                 if self.choice == Choice::Loopback {
+                    self.selected_name = None;
                     if !self.invalid_edit && parse_port(&text).is_some() {
                         self.port = text;
                         self.notice("Port pasted. Review it and press Enter to start.");
@@ -84,10 +249,22 @@ impl Menu {
         if key.kind != KeyEventKind::Press {
             return Action::None;
         }
+        if self.picker.is_some() {
+            if key.code != KeyCode::Esc && crate::ui::quit_key(key) {
+                return Action::Quit;
+            }
+            return self.picker_key(key);
+        }
         if crate::ui::quit_key(key) {
             return Action::Quit;
         }
         match key.code {
+            KeyCode::F(2) => {
+                self.picker = Some(Picker {
+                    selected: 0,
+                    page_size: 7,
+                })
+            }
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
                 self.choice = match self.choice {
                     Choice::Offline => Choice::Loopback,
@@ -136,6 +313,7 @@ impl Menu {
                 }
             },
             KeyCode::Backspace if self.choice == Choice::Loopback => {
+                self.selected_name = None;
                 self.port.pop();
                 self.invalid_edit = false;
                 self.notice.clear();
@@ -144,6 +322,7 @@ impl Menu {
                 if self.choice == Choice::Loopback
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
+                self.selected_name = None;
                 self.port.clear();
                 self.invalid_edit = false;
                 self.notice.clear();
@@ -154,6 +333,7 @@ impl Menu {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
+                self.selected_name = None;
                 if self.invalid_edit {
                     // Do not normalize 1a2 to 12, even if the latest key is a digit.
                     self.notice("Invalid edit; Backspace or Ctrl-U before Enter.");
@@ -170,9 +350,20 @@ impl Menu {
         Action::None
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>) {
+    pub fn draw(&mut self, frame: &mut Frame<'_>) {
+        if self.picker.is_some() {
+            self.draw_picker(frame);
+            return;
+        }
         let area = frame.area();
         if area.is_empty() {
+            return;
+        }
+        if area.width < 40 || area.height < 12 {
+            frame.render_widget(
+                Paragraph::new("Resize to 40x12 | q quit").wrap(Wrap { trim: true }),
+                area,
+            );
             return;
         }
         let [
@@ -182,12 +373,14 @@ impl Menu {
             port,
             direction,
             safety,
+            profile_row,
             message,
             help,
         ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -243,6 +436,33 @@ impl Menu {
             direction,
         );
         frame.render_widget(Paragraph::new("No network traffic until Enter."), safety);
+        let (profile_text, profile_style) = if self.profile_warning {
+            (
+                "Profiles unavailable; manual mode (F2)".to_owned(),
+                Style::default().fg(Color::Yellow),
+            )
+        } else if let Some(name) = &self.selected_name {
+            let prefix = "F2: profile ";
+            (
+                format!(
+                    "{prefix}{}",
+                    clip(
+                        name,
+                        usize::from(profile_row.width).saturating_sub(prefix.len())
+                    )
+                ),
+                highlight,
+            )
+        } else {
+            (
+                format!("F2: saved profiles ({})", self.profiles.len()),
+                muted,
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(profile_text).style(profile_style),
+            profile_row,
+        );
         let notice = if self.notice.is_empty() && self.choice == Choice::Loopback && self.both {
             "Both needs your own persistent server."
         } else {
@@ -273,6 +493,135 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+    #[test]
+    fn picker_is_read_only_until_space_then_main_enter_is_separate() {
+        let profiles = vec![
+            Profile {
+                port: 5101,
+                name: "First".into(),
+            },
+            Profile {
+                port: 5102,
+                name: "Second".into(),
+            },
+        ];
+        let mut menu = Menu::with_profiles(Ok(profiles));
+        assert_eq!(menu.choice, Choice::Offline);
+        assert_eq!(menu.key(key(KeyCode::F(2))), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Down)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(menu.event(Event::Paste("5200\n".into())), Action::None);
+        assert_eq!(menu.event(Event::Resize(40, 12)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Esc)), Action::None);
+        assert_eq!(menu.choice, Choice::Offline);
+        assert_eq!(menu.port, "5201");
+        assert!(menu.selected_name.is_none());
+        menu.key(key(KeyCode::Down));
+        menu.key(key(KeyCode::Left)); // Both, preserved on apply
+        menu.key(key(KeyCode::F(2)));
+        menu.key(key(KeyCode::Down));
+        assert_eq!(menu.key(key(KeyCode::Char(' '))), Action::None);
+        assert!(menu.picker.is_none());
+        assert_eq!(menu.choice, Choice::Loopback);
+        assert_eq!(menu.port, "5102");
+        assert_eq!(menu.selected_name.as_deref(), Some("Second"));
+        assert!(!menu.invalid_edit);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::Both(5102));
+        menu.key(key(KeyCode::Backspace));
+        assert!(menu.selected_name.is_none());
+        assert_eq!(menu.port, "510");
+        menu.key(key(KeyCode::F(2)));
+        assert_eq!(menu.key(key(KeyCode::Char(' '))), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Right)), Action::None);
+        assert_eq!(menu.selected_name.as_deref(), Some("First"));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5101, Direction::Upload)
+        );
+        menu.event(Event::Paste("5103".into()));
+        assert!(menu.selected_name.is_none());
+        assert_eq!(menu.port, "5103");
+    }
+
+    #[test]
+    fn picker_paging_resize_and_clip_long_unicode_without_losing_port() {
+        let profiles = (1..=64)
+            .map(|port| Profile {
+                port,
+                name: "界".repeat(64),
+            })
+            .collect();
+        let mut menu = Menu::with_profiles(Ok(profiles));
+        menu.key(key(KeyCode::F(2)));
+        for (width, height) in [(40, 12), (80, 24), (120, 40), (8, 3), (40, 12)] {
+            let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+            t.draw(|f| menu.draw(f)).unwrap();
+            let text: String = t
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            if width >= 40 {
+                assert!(text.contains("SAVED LOCAL PROFILES"));
+                assert!(text.contains("Space: apply"));
+                assert!(text.contains("Enter never starts"));
+                menu.key(key(KeyCode::PageDown));
+            } else {
+                assert!(text.contains("Resize"));
+            }
+            assert!(menu.picker.as_ref().unwrap().selected < 64);
+        }
+        menu.key(key(KeyCode::End));
+        menu.key(key(KeyCode::Down));
+        menu.key(key(KeyCode::PageDown));
+        let mut t = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        t.draw(|f| menu.draw(f)).unwrap();
+        let text: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("   64"));
+        assert!(text.contains('…'));
+        assert!(Line::from(clip("界界界界界", 5)).width() <= 5);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Char(' '))), Action::None);
+        assert_eq!(menu.port, "64");
+    }
+
+    #[test]
+    fn malformed_config_warning_visible_and_never_renders_raw_details() {
+        let mut menu = Menu::with_profiles(Err(
+            "malformed: secret path and controls \x1b and remote marker".into(),
+        ));
+        for _ in 0..2 {
+            let mut t = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            t.draw(|f| menu.draw(f)).unwrap();
+            let text: String = t
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("Profiles unavailable; manual mode"));
+            assert!(!text.contains("secret path"));
+            menu.key(key(KeyCode::Tab));
+        }
+        menu.key(key(KeyCode::F(2)));
+        assert_eq!(menu.key(key(KeyCode::Char(' '))), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(menu.key(key(KeyCode::Esc)), Action::None);
+        menu.key(key(KeyCode::Down));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5201, Direction::Upload)
+        );
     }
     #[test]
     fn only_enter_starts_selected_mode_and_ports_are_strict() {
