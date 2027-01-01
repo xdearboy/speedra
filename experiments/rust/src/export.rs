@@ -197,13 +197,16 @@ impl Report {
     }
     pub fn loopback(direction: Direction, result: Result<Stats, RunError>) -> Self {
         match result {
-            Ok(stats) => Self::new(
-                Provenance::LiveLoopback,
-                Status::Complete,
-                vec![Leg::completed(Some(direction), &stats)],
-            ),
+            Ok(stats) => Self::loopback_complete(direction, &stats),
             Err(error) => Self::loopback_error(direction, (&error).into()),
         }
+    }
+    pub fn loopback_complete(direction: Direction, stats: &Stats) -> Self {
+        Self::new(
+            Provenance::LiveLoopback,
+            Status::Complete,
+            vec![Leg::completed(Some(direction), stats)],
+        )
     }
     pub fn loopback_error(direction: Direction, error: ErrorKind) -> Self {
         Self::new(

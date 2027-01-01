@@ -1,4 +1,6 @@
 use crate::{
+    export::Report,
+    export_file,
     menu::{Action, Menu},
     parser::{self, Direction, Source, Stats},
     runner::{self, LiveProgress, StreamMode},
@@ -329,12 +331,14 @@ fn draw(frame: &mut Frame<'_>, state: &State) {
         }
         ResultsLayout::Compact => frame.render_widget(summary, body),
     }
-    let hint = if state.from_menu {
-        "Arrows: page | Esc: menu | q: quit"
+    let hint = if !export_file::usable(area.width, area.height) {
+        "Resize for save | q/Esc: quit"
+    } else if state.from_menu {
+        "Arrows: page | s: save | Esc: menu | q"
     } else if compact {
-        "Arrows: page | q/Esc: quit | resize"
+        "s: save | q/Esc: quit | resize | arrows"
     } else {
-        "Left/Right: page | q/Esc: quit"
+        "Arrows: page | s: save | q/Esc: quit"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
@@ -398,9 +402,21 @@ fn results(
         }
         if event::poll(Duration::from_millis(100))?
             && let Event::Key(key) = event::read()?
-            && let Some(navigation) = result_key(&mut state, key)
         {
-            return Ok(navigation);
+            let size = terminal.size()?;
+            if export_file::open_key(key) && export_file::usable(size.width, size.height) {
+                let report = match source {
+                    Source::Offline => Report::offline(&state.stats),
+                    Source::Loopback(_, direction) => {
+                        Report::loopback_complete(direction, &state.stats)
+                    }
+                };
+                if export_file::dialog(terminal, &report, signal)? {
+                    return Ok(Navigation::Quit);
+                }
+            } else if let Some(navigation) = result_key(&mut state, key) {
+                return Ok(navigation);
+            }
         }
     }
 }
@@ -566,7 +582,7 @@ fn run_worker(
     signal: &AtomicBool,
     from_menu: bool,
     dual: bool,
-) -> Result<WorkOutcome, Box<dyn std::error::Error>> {
+) -> Result<WorkOutcome, runner::RunError> {
     if signal.load(Ordering::Acquire) {
         return Ok(WorkOutcome::Quit);
     }
@@ -615,11 +631,13 @@ fn run_worker(
     if wait.is_err() {
         cancel.store(true, Ordering::Release);
     }
-    let result = worker.join().map_err(|_| "Loopback worker panicked")?;
+    let result = worker
+        .join()
+        .map_err(|_| runner::RunError::Io(io::Error::other("Loopback worker panicked")))?;
     if matches!(&result, Err(runner::RunError::Cleanup(_))) {
-        return Err(result.unwrap_err().into());
+        return Err(result.unwrap_err());
     }
-    wait?;
+    wait.map_err(runner::RunError::Io)?;
     if signal.load(Ordering::Acquire) {
         navigation = Some(Navigation::Quit);
     }
@@ -665,7 +683,7 @@ pub fn run_loopback(
     }
 }
 
-type DualUiResult = runner::DualResult<Box<dyn std::error::Error>>;
+type DualUiResult = runner::DualResult<runner::RunError>;
 
 fn dual_workers(
     terminal: &mut RealTerminal,
@@ -680,7 +698,7 @@ fn dual_workers(
         // next leg. Each earlier worker has already been joined.
         if signal.load(Ordering::Acquire) {
             navigation = Some(Navigation::Quit);
-            return Err(runner::RunError::Cancelled.into());
+            return Err(runner::RunError::Cancelled);
         }
         if direction == Direction::Upload {
             let pending = (|| -> io::Result<Option<Navigation>> {
@@ -705,25 +723,25 @@ fn dual_workers(
             match pending {
                 Ok(Some(next)) => {
                     navigation = Some(next);
-                    return Err(runner::RunError::Cancelled.into());
+                    return Err(runner::RunError::Cancelled);
                 }
                 Ok(None) => {}
                 Err(err) => {
                     fatal = true;
-                    return Err(err.into());
+                    return Err(runner::RunError::Io(err));
                 }
             }
         }
         match run_worker(terminal, port, direction, signal, from_menu, true) {
             Ok(WorkOutcome::Complete(stats)) => Ok(stats),
-            Ok(WorkOutcome::Failed(err)) => Err(err.into()),
+            Ok(WorkOutcome::Failed(err)) => Err(err),
             Ok(WorkOutcome::Back) => {
                 navigation = Some(Navigation::Back);
-                Err(runner::RunError::Cancelled.into())
+                Err(runner::RunError::Cancelled)
             }
             Ok(WorkOutcome::Quit) => {
                 navigation = Some(Navigation::Quit);
-                Err(runner::RunError::Cancelled.into())
+                Err(runner::RunError::Cancelled)
             }
             Err(err) => {
                 fatal = true;
@@ -830,7 +848,13 @@ fn draw_dual<E: std::fmt::Display>(
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
     }
     frame.render_widget(
-        Paragraph::new("Arrows: chart | Esc: back | q: quit"),
+        Paragraph::new(
+            if result.download.is_some() && export_file::usable(area.width, area.height) {
+                "Arrows: chart | s: save | Esc: back | q"
+            } else {
+                "Arrows: chart | Esc: back | q: quit"
+            },
+        ),
         footer,
     );
 }
@@ -851,6 +875,14 @@ fn dual_results(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            let size = terminal.size()?;
+            if result.download.is_some()
+                && export_file::open_key(key)
+                && export_file::usable(size.width, size.height)
+                && export_file::dialog(terminal, &Report::both(result), Some(signal))?
+            {
+                return Ok(Navigation::Quit);
+            }
             if key.code == KeyCode::Esc && from_menu {
                 return Ok(Navigation::Back);
             }

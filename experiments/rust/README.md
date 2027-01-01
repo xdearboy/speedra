@@ -73,6 +73,26 @@ valid. RTT is converted from microseconds to milliseconds. For parity with v1,
 a present sender RTT takes precedence over receiver RTT, while nonpositive
 RTT is unavailable (so a present zero sender RTT still displays n/a).
 
+## Save a result from the TUI
+
+On a completed result (including a partial Both result with a confirmed
+Download), press **s** to open the JSON export form. The terminal must be at
+least 40 columns by 12 rows. Type or paste a full absolute local file path
+(up to 200 printable ASCII characters; no shell expansion or relative paths).
+Press Enter to review the exact destination, then **F8** to create the new
+file. Backspace on the review screen returns to editing. Esc returns to the
+unchanged result; Ctrl-C quits. On resize below the minimum, review must be
+repeated. A paste, Enter, navigation, or cancellation never writes a file.
+
+The saved document is the same versioned schema as **--json**, including
+the original recording/local-only provenance and confirmed partial legs.
+No new test, automatic file, history, parent directory creation, or overwrite
+occurs. Existing files and symlinks are refused; on an error, the result stays
+available and the path can be edited. A secure temporary file in the selected
+parent is flushed and synced before no-clobber publication; filesystems without
+support for that operation may report a save error. A native terminal capable
+of sending F8 is required. The result is retained only for the current view.
+
 ## Machine-readable results
 
 Use `--json` as an explicit alternative to `--plain` for an offline fixture or
@@ -362,7 +382,7 @@ ordering, finite rates, omitted indices, stream/line/sample caps, nonzero exits
 and error events. A staged fake executable smoke checks a zero interval chart
 before final results, cancellation, errors and pre-probed classic fallback.
 
-The experiment does not yet include in-menu profile editing, an external server registry, geolocation,
+The experiment does not yet include an external server registry, geolocation,
 install tooling, external
 measurements, release or deployments. Only Linux x86-64 with iperf3 3.18 was
 exercised for the live local path. Do not compare this small prototype's startup or binary size with the
