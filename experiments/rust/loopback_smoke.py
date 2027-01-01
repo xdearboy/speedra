@@ -126,4 +126,11 @@ with server() as port:
         if proc.poll() is None:
             proc.kill()
             proc.communicate(timeout=2)
-print("Real local-only iperf3 CLI, TUI and cancellation smoke passed.")
+# Reserve an owned local port without listening so iperf3 fails deterministically.
+# This exercises the actual -J top-level error from the local iperf3 executable.
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed:
+    closed.bind(("127.0.0.1", 0))
+    result = subprocess.run(command(closed.getsockname()[1], True), capture_output=True, timeout=12)
+    assert result.returncode != 0 and b"JSON error:" in result.stderr, result.stderr
+    assert b"Throughput:" not in result.stdout
+print("Real local-only iperf3 CLI, TUI, cancellation and error smoke passed.")

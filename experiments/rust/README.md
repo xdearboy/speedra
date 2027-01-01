@@ -70,7 +70,9 @@ only successful parsed final results appear, labeled **LIVE LOOPBACK**.
 `q`, `Esc` or Ctrl-C cancel the live TUI; Ctrl-C cancels plain mode. The
 adapter drains stdout and stderr concurrently (4 MiB / 64 KiB limits), kills
 and waits for the child on timeout (8 seconds), cancellation or capture error,
-and rejects malformed output or an unsuccessful exit. Cancellation or failure
+and rejects malformed output or an unsuccessful exit. On a failed exit, only
+a bounded, escaped top-level JSON `error` diagnostic (or stderr fallback) is
+displayed; partial results are never accepted as success. Cancellation or failure
 returns a nonzero exit status without a misleading result. Fatal process kill
 or OS failure is outside the graceful cleanup guarantee.
 

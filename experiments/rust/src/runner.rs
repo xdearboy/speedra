@@ -41,7 +41,7 @@ impl fmt::Display for RunError {
             Self::Exit(status, detail) if detail.is_empty() => {
                 write!(out, "iperf3 failed: {status}")
             }
-            Self::Exit(status, detail) => write!(out, "iperf3 failed: {status}; stderr: {detail}"),
+            Self::Exit(status, detail) => write!(out, "iperf3 failed: {status}; {detail}"),
             Self::Parse(err) => write!(out, "iperf3 returned unusable JSON: {err}"),
             Self::Cleanup(err) => write!(out, "Could not confirm iperf3 cleanup: {err}"),
         }
@@ -170,15 +170,48 @@ async fn capture(
     outcome
 }
 
+fn safe_detail(text: &str) -> String {
+    // Never display raw controls or a partial escape; limit escaped text to 300 bytes.
+    let mut out = String::new();
+    for ch in text.trim().chars() {
+        let escaped = ch.escape_default().to_string();
+        if out.len() + escaped.len() > 297 {
+            out.push_str("...");
+            break;
+        }
+        out.push_str(&escaped);
+    }
+    out
+}
+
+fn failure_detail(captured: &Captured) -> String {
+    #[derive(serde::Deserialize)]
+    struct Failure {
+        error: Option<String>,
+    }
+    // Classic iperf3 -J may put its diagnostic in a top-level `error` on
+    // stdout rather than stderr. Only extract that field from a complete
+    // UTF-8 JSON object, never treat failure output as successful stats.
+    let diagnostic = std::str::from_utf8(&captured.stdout)
+        .ok()
+        .filter(|text| text.trim_start().starts_with('{'))
+        .and_then(|text| serde_json::from_str::<Failure>(text).ok())
+        .and_then(|failure| failure.error)
+        .map(|error| safe_detail(&error));
+    if let Some(detail) = diagnostic.filter(|detail| !detail.is_empty()) {
+        return format!("JSON error: {detail}");
+    }
+    let stderr = safe_detail(&String::from_utf8_lossy(&captured.stderr));
+    if stderr.is_empty() {
+        String::new()
+    } else {
+        format!("stderr: {stderr}")
+    }
+}
+
 fn parse_output(captured: Captured) -> Result<Stats, RunError> {
     if !captured.status.success() {
-        // Escape terminal/control characters and bound display length; never render raw stderr.
-        let detail = String::from_utf8_lossy(&captured.stderr)
-            .chars()
-            .flat_map(char::escape_default)
-            .take(300)
-            .collect();
-        return Err(RunError::Exit(captured.status, detail));
+        return Err(RunError::Exit(captured.status, failure_detail(&captured)));
     }
     parser::parse(&captured.stdout).map_err(RunError::Parse)
 }
@@ -420,5 +453,59 @@ mod tests {
                 Err(RunError::Parse(_))
             ));
         }
+    }
+    #[test]
+    fn nonzero_json_error_is_only_a_bounded_sanitized_diagnostic() {
+        let cancel = AtomicBool::new(false);
+        let runtime = rt();
+        let mut failure = runtime
+            .block_on(capture(
+                fake("fail"),
+                &cancel,
+                Duration::from_secs(3),
+                1024,
+                1024,
+            ))
+            .unwrap();
+        // The helper harness writes its own stdout header; inject representative
+        // iperf3 -J data while keeping its actual failed child exit and stderr.
+        let message = format!("failed\x1b[2J\n{}", "x".repeat(500));
+        failure.stdout =
+            serde_json::to_vec(&serde_json::json!({"error": message, "private": "ignored field"}))
+                .unwrap();
+        let detail = failure_detail(&failure);
+        assert!(
+            detail.starts_with("JSON error: failed\\u{1b}[2J\\n"),
+            "{detail}"
+        );
+        assert!(detail.ends_with("..."));
+        assert!(detail.len() <= "JSON error: ".len() + 300);
+        assert!(!detail.contains("ignored field"));
+        assert!(!detail.contains('\x1b') && !detail.contains('\n'));
+        assert!(matches!(parse_output(failure), Err(RunError::Exit(_, _))));
+        let mut fallback = runtime
+            .block_on(capture(
+                fake("fail"),
+                &cancel,
+                Duration::from_secs(3),
+                1024,
+                1024,
+            ))
+            .unwrap();
+        for invalid in [
+            br#"{"nested":{"error":"ignore"}}"#.as_slice(),
+            br#"["ignore"]"#,
+            br#"{"error":123}"#,
+            br#"{"error":"ignore"} trailing"#,
+            br#"{"error":"   "}"#,
+            b"\xff",
+        ] {
+            fallback.stdout = invalid.to_vec();
+            let detail = failure_detail(&fallback);
+            assert!(detail.starts_with("stderr: failure"), "{detail}");
+            assert!(!detail.contains("ignore"));
+        }
+        fallback.stderr.clear();
+        assert!(failure_detail(&fallback).is_empty());
     }
 }
