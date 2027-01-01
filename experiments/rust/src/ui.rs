@@ -897,11 +897,27 @@ pub fn interactive(
         if signal.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Before restoring a usable view, drain already queued hidden-view
+        // keys with the reducer still locked. In particular a queued Enter
+        // from before resize must not start a newly visible selection.
+        let size = terminal.size()?;
+        if menu.awaiting_usable_render(size.width, size.height) && event::poll(Duration::ZERO)? {
+            let queued = event::read()?;
+            let actual = terminal.size()?;
+            if menu.event(queued, actual.width, actual.height) == Action::Quit {
+                return Ok(());
+            }
+            continue;
+        }
         terminal.draw(|frame| menu.draw(frame))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        match menu.event(event::read()?) {
+        let event = event::read()?;
+        // Backend size is queried after reading the event, not inferred from
+        // the most recently queued resize or the previous rendered frame.
+        let size = terminal.size()?;
+        match menu.event(event, size.width, size.height) {
             Action::None => {}
             Action::Quit => return Ok(()),
             Action::Offline => {

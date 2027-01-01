@@ -37,6 +37,10 @@ struct Picker {
     page_size: usize,
 }
 
+fn usable_viewport(width: u16, height: u16) -> bool {
+    width >= 40 && height >= 12
+}
+
 pub struct Menu {
     choice: Choice,
     direction: Direction,
@@ -48,6 +52,7 @@ pub struct Menu {
     profile_warning: bool,
     picker: Option<Picker>,
     selected_name: Option<String>,
+    rendered_usable: bool,
 }
 
 impl Default for Menu {
@@ -63,6 +68,7 @@ impl Default for Menu {
             profile_warning: false,
             picker: None,
             selected_name: None,
+            rendered_usable: false,
         }
     }
 }
@@ -130,7 +136,7 @@ impl Menu {
 
     fn draw_picker(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
-        if area.width < 40 || area.height < 12 {
+        if !usable_viewport(area.width, area.height) {
             frame.render_widget(
                 Paragraph::new("Resize to 40x12 | Esc back").wrap(Wrap { trim: true }),
                 area,
@@ -216,7 +222,33 @@ impl Menu {
         self.notice = text.into();
     }
 
-    pub fn event(&mut self, event: Event) -> Action {
+    pub fn awaiting_usable_render(&self, width: u16, height: u16) -> bool {
+        !self.rendered_usable && usable_viewport(width, height)
+    }
+
+    /// Launch/edit only when the last rendered view was usable *and* the
+    /// terminal's actual size at input remains usable. Resize events never
+    /// authorize a view which has not been drawn yet.
+    pub fn event(&mut self, event: Event, width: u16, height: u16) -> Action {
+        if let Event::Resize(event_width, event_height) = event {
+            if !usable_viewport(event_width, event_height) || !usable_viewport(width, height) {
+                self.rendered_usable = false;
+            }
+            return Action::None;
+        }
+        if !self.rendered_usable || !usable_viewport(width, height) {
+            self.rendered_usable = false;
+            // Keep escape/back/quit available on an unreadable viewport; all
+            // other key/paste operations, even Enter/Space/F2, are inert.
+            return match event {
+                Event::Key(key) if crate::ui::quit_key(key) => self.key(key),
+                _ => Action::None,
+            };
+        }
+        self.apply_event(event)
+    }
+
+    fn apply_event(&mut self, event: Event) -> Action {
         if self.picker.is_some() {
             return match event {
                 Event::Key(key) => self.key(key),
@@ -245,7 +277,7 @@ impl Menu {
         }
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Action {
+    fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind != KeyEventKind::Press {
             return Action::None;
         }
@@ -351,6 +383,8 @@ impl Menu {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        self.rendered_usable = usable_viewport(area.width, area.height);
         if self.picker.is_some() {
             self.draw_picker(frame);
             return;
@@ -359,7 +393,7 @@ impl Menu {
         if area.is_empty() {
             return;
         }
-        if area.width < 40 || area.height < 12 {
+        if !usable_viewport(area.width, area.height) {
             frame.render_widget(
                 Paragraph::new("Resize to 40x12 | q quit").wrap(Wrap { trim: true }),
                 area,
@@ -495,6 +529,93 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
     #[test]
+    fn hidden_menu_and_picker_ignore_all_mutation_until_visible_redraw() {
+        let mut menu = Menu::with_profiles(Ok(vec![
+            Profile {
+                port: 6201,
+                name: "Alpha".into(),
+            },
+            Profile {
+                port: 6202,
+                name: "Beta".into(),
+            },
+        ]));
+        let send =
+            |menu: &mut Menu, code, width, height| menu.event(Event::Key(key(code)), width, height);
+        let mut tiny = Terminal::new(TestBackend::new(35, 10)).unwrap();
+        tiny.draw(|f| menu.draw(f)).unwrap();
+        for code in [
+            KeyCode::F(2),
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Char('9'),
+        ] {
+            assert_eq!(send(&mut menu, code, 35, 10), Action::None);
+        }
+        assert_eq!(menu.choice, Choice::Offline);
+        assert!(menu.picker.is_none());
+        assert_eq!(menu.port, "5201");
+        // Even a sufficiently large actual viewport must be redrawn before
+        // a key can act on its previously hidden menu.
+        assert_eq!(menu.event(Event::Resize(40, 12), 40, 12), Action::None);
+        assert_eq!(send(&mut menu, KeyCode::Enter, 40, 12), Action::None);
+
+        let mut normal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        normal.draw(|f| menu.draw(f)).unwrap();
+        // Race: terminal resized before keyboard event, last frame is large.
+        assert_eq!(send(&mut menu, KeyCode::Enter, 35, 10), Action::None);
+        assert_eq!(menu.choice, Choice::Offline);
+        normal.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(send(&mut menu, KeyCode::F(2), 40, 12), Action::None);
+        normal.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(menu.picker.as_ref().unwrap().selected, 0);
+        // Race in picker: actual viewport tiny before resize event/render.
+        for code in [
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::End,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+        ] {
+            assert_eq!(send(&mut menu, code, 35, 10), Action::None);
+        }
+        assert_eq!(
+            menu.event(Event::Paste("6202".into()), 35, 10),
+            Action::None
+        );
+        assert_eq!(menu.picker.as_ref().unwrap().selected, 0);
+        assert_eq!(menu.choice, Choice::Offline);
+        assert_eq!(menu.port, "5201");
+        tiny.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(send(&mut menu, KeyCode::Char(' '), 40, 12), Action::None);
+        normal.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(send(&mut menu, KeyCode::Char(' '), 40, 12), Action::None);
+        assert_eq!(menu.port, "6201");
+        assert_eq!(menu.selected_name.as_deref(), Some("Alpha"));
+        normal.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(
+            send(&mut menu, KeyCode::Enter, 40, 12),
+            Action::Loopback(6201, Direction::Upload)
+        );
+
+        // Escape from a hidden picker and q/Ctrl-C remain available.
+        send(&mut menu, KeyCode::F(2), 40, 12);
+        tiny.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(send(&mut menu, KeyCode::Esc, 35, 10), Action::None);
+        assert!(menu.picker.is_none());
+        assert_eq!(send(&mut menu, KeyCode::Char('q'), 35, 10), Action::Quit);
+        assert_eq!(
+            menu.event(
+                Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                35,
+                10
+            ),
+            Action::Quit
+        );
+    }
+
+    #[test]
     fn picker_is_read_only_until_space_then_main_enter_is_separate() {
         let profiles = vec![
             Profile {
@@ -511,8 +632,11 @@ mod tests {
         assert_eq!(menu.key(key(KeyCode::F(2))), Action::None);
         assert_eq!(menu.key(key(KeyCode::Down)), Action::None);
         assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
-        assert_eq!(menu.event(Event::Paste("5200\n".into())), Action::None);
-        assert_eq!(menu.event(Event::Resize(40, 12)), Action::None);
+        assert_eq!(
+            menu.apply_event(Event::Paste("5200\n".into())),
+            Action::None
+        );
+        assert_eq!(menu.apply_event(Event::Resize(40, 12)), Action::None);
         assert_eq!(menu.key(key(KeyCode::Esc)), Action::None);
         assert_eq!(menu.choice, Choice::Offline);
         assert_eq!(menu.port, "5201");
@@ -539,7 +663,7 @@ mod tests {
             menu.key(key(KeyCode::Enter)),
             Action::Loopback(5101, Direction::Upload)
         );
-        menu.event(Event::Paste("5103".into()));
+        menu.apply_event(Event::Paste("5103".into()));
         assert!(menu.selected_name.is_none());
         assert_eq!(menu.port, "5103");
     }
@@ -691,7 +815,7 @@ mod tests {
             menu.key(key(KeyCode::Enter)),
             Action::Loopback(5201, Direction::Upload)
         );
-        menu.event(Event::Paste("1a2".into()));
+        menu.apply_event(Event::Paste("1a2".into()));
         menu.key(key(KeyCode::Right));
         assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
     }
@@ -749,10 +873,13 @@ mod tests {
     #[test]
     fn bracketed_paste_is_atomic_port_edit_only_and_cannot_start() {
         let mut menu = Menu::default();
-        assert_eq!(menu.event(Event::Paste("5201\n".into())), Action::None);
+        assert_eq!(
+            menu.apply_event(Event::Paste("5201\n".into())),
+            Action::None
+        );
         assert_eq!(menu.choice, Choice::Offline);
         menu.key(key(KeyCode::Down));
-        assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
+        assert_eq!(menu.apply_event(Event::Paste("1234".into())), Action::None);
         assert_eq!(menu.port, "1234");
         assert_eq!(
             menu.key(key(KeyCode::Enter)),
@@ -768,15 +895,15 @@ mod tests {
             "",
             "５２０１",
         ] {
-            assert_eq!(menu.event(Event::Paste(invalid.into())), Action::None);
+            assert_eq!(menu.apply_event(Event::Paste(invalid.into())), Action::None);
             assert!(menu.invalid_edit);
             assert_eq!(menu.port, "1234");
             assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
-            assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
+            assert_eq!(menu.apply_event(Event::Paste("1234".into())), Action::None);
             assert!(menu.invalid_edit);
             assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
             menu.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-            assert_eq!(menu.event(Event::Paste("1234".into())), Action::None);
+            assert_eq!(menu.apply_event(Event::Paste("1234".into())), Action::None);
             assert!(!menu.invalid_edit);
         }
     }

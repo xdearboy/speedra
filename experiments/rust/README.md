@@ -172,6 +172,8 @@ no-op. A second, separate Enter in the main menu starts the test using its
 existing Upload/Download/Both selection. Default Offline is unchanged.
 Manual port editing clears the displayed profile name. The picker clips
 long names and provides paging; resize to at least 40×12 for menu/picker.
+Below that minimum, editing, applying, navigating, and starting are disabled
+until a usable frame is rendered; Esc/back and quit still work.
 A malformed/unreadable store shows a bounded generic warning and leaves
 manual mode available, without exposing raw config or path contents.
 The profile snapshot is loaded only when entering the TTY interactive path

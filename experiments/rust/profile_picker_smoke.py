@@ -142,6 +142,60 @@ def launch(path, env, valid, log):
             os.waitpid(pid,0)
         os.close(fd)
 
+def tiny_gate(path, env, log):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(binary, [binary,"--interactive","--profile-file",str(path)], env)
+    resize(fd,10,35)
+    os.set_blocking(fd,False)
+    data=b""
+    status=None
+    try:
+        data += wait_screen(fd,lambda b:b"Resize to 40x12" in b,"tiny main")
+        os.write(fd,F2+DOWN+b" \r")
+        time.sleep(0.2)
+        data += drain(fd)
+        assert not log.exists()
+        assert b"Resize to 40x12" in rendered(data)
+        assert b"Throughput" not in rendered(data)
+        # Another queued Enter before expanding cannot launch a hidden mode.
+        os.write(fd,b"\r")
+        resize(fd,12,40)
+        data += wait_screen(fd,lambda b:b"Choose" in b and b"> Offline" in b and b"5201" in b,
+                            "usable menu unchanged",prior=data)
+        assert not log.exists()
+        os.write(fd,F2)
+        data += wait_screen(fd,lambda b:b"SAVED LOCAL PROFILES" in b and b">  6201" in b,
+                            "picker first row",prior=data)
+        resize(fd,10,35)
+        os.write(fd,DOWN+b" ")
+        data += wait_screen(fd,lambda b:b"Resize to 40x12" in b,"tiny picker",prior=data)
+        os.write(fd,DOWN+b"\x1b[6~ \r")
+        time.sleep(0.2)
+        data += drain(fd)
+        assert not log.exists()
+        resize(fd,12,40)
+        data += wait_screen(fd,lambda b:b"SAVED LOCAL PROFILES" in b and b">  6201" in b,
+                            "picker selection unchanged after resize",prior=data)
+        os.write(fd,b" ")
+        data += wait_screen(fd,lambda b:b"6201" in b and b"Alpha" in b and b"Profile applied" in b,
+                            "visible Space applies original profile",prior=data)
+        assert not log.exists()
+        os.write(fd,b"\r")
+        data += wait_screen(fd,lambda b:b"Throughput" in b,"visible explicit Enter",prior=data)
+        calls=[json.loads(row) for row in log.read_text().splitlines()]
+        assert calls == [["--help"], ["-c","127.0.0.1","-p","6201","-t","2","-P","1","-b","10M","-J"]],calls
+        os.write(fd,b"q")
+        data += wait_screen(fd,lambda b:b"\x1b[?1049l" in b and b"\x1b[?2004l" in b,"restore after tiny",raw=True)
+        _,status=os.waitpid(pid,0)
+        assert status==0
+    finally:
+        if status is None:
+            try: os.kill(pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            os.waitpid(pid,0)
+        os.close(fd)
+
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     log = root / "iperf-calls"
@@ -151,7 +205,7 @@ args=sys.argv[1:]
 with open(os.environ['PICKER_LOG'],'a') as f: print(json.dumps(args), file=f)
 if args == ['--help']:
     print('classic only'); sys.exit(0)
-assert args == ['-c','127.0.0.1','-p','6202','-t','2','-P','1','-b','10M','-J'], args
+assert args == ['-c','127.0.0.1','-p',os.environ.get('PICKER_EXPECT_PORT','6202'),'-t','2','-P','1','-b','10M','-J'], args
 data=json.load(open(os.environ['PICKER_FIXTURE']))
 data['start']={'test_start':{'reverse':0}}
 print(json.dumps(data))
@@ -164,6 +218,9 @@ print(json.dumps(data))
         {"port":6300+i,"name":"界"*64} for i in range(10)]}))
     old = good.read_bytes()
     launch(good,env,True,log)
+    assert good.read_bytes() == old
+    log.unlink()
+    tiny_gate(good,dict(env,PICKER_EXPECT_PORT="6201"),log)
     assert good.read_bytes() == old
     log.unlink()
     bad = root/"SECRET_MARKER.json"
@@ -181,4 +238,4 @@ print(json.dumps(data))
         result = subprocess.run([binary,*args],env=env,capture_output=True,timeout=3)
         assert result.returncode == 0 and b"SECRET_MARKER" not in result.stderr
     assert default.read_bytes() == bad_old and not log.exists()
-print("Profile picker PTY: F2/selection/Enter-noop/Space/apply/explicit start, resize, warning, restore and read-only PASS")
+print("Profile picker PTY: F2/selection/Enter-noop/Space/apply/explicit start, tiny resize gate, warning, restore and read-only PASS")
