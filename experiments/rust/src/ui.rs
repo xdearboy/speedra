@@ -150,7 +150,7 @@ fn summary_lines(state: &State, compact: bool) -> Vec<Line<'static>> {
         "Intervals"
     };
     lines.push(Line::from(format!(
-        "{intervals_label} ({} total) / page {} of {}",
+        "{intervals_label}: {} | page {}/{}",
         stats.intervals.len(),
         state.page + 1,
         state.pages()
@@ -270,8 +270,9 @@ fn draw(frame: &mut Frame<'_>, state: &State) {
     let source = match state.source {
         Source::Loopback(port, direction) if mode == ResultsLayout::Compact => {
             format!(
-                "LIVE LOOPBACK 127.0.0.1:{port}\nnot internet speed | {}",
-                direction.label()
+                "LIVE LOOPBACK 127.0.0.1:{port} {}\n{} | not internet speed",
+                direction.label(),
+                direction.flow()
             )
         }
         Source::Offline => format!(
@@ -423,28 +424,44 @@ fn draw_running(
     let highlight = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
-    let mut lines = vec![
-        Line::from("SPEEDRA / 2.0 LAB"),
-        Line::from(format!(
+    let compact = frame.area().width < 64;
+    let mut lines = vec![Line::from("SPEEDRA / 2.0 LAB")];
+    if compact {
+        lines.extend([
+            Line::from(format!("LOCAL LOOPBACK: 127.0.0.1:{port}")),
+            Line::from(format!("{} ({})", direction.label(), direction.flow())),
+        ]);
+    } else {
+        lines.push(Line::from(format!(
             "LOCAL LOOPBACK: 127.0.0.1:{port} | {} ({})",
             direction.label(),
             direction.flow()
-        )),
-        Line::from(if stopping {
-            "Cancelling / cleaning up"
-        } else {
-            match mode {
-                StreamMode::Probing => "Checking local iperf3 capabilities",
-                StreamMode::Classic => "Running iperf3 - awaiting final JSON",
-                StreamMode::Streaming => "Running iperf3 - actual interval events",
-            }
-        }),
-        Line::from(format!(
+        )));
+    }
+    lines.push(Line::from(if stopping {
+        "Cancelling / cleaning up"
+    } else {
+        match (mode, compact) {
+            (StreamMode::Probing, _) => "Checking local iperf3 capabilities",
+            (StreamMode::Classic, true) => "Running iperf3 - final JSON only",
+            (StreamMode::Classic, false) => "Running iperf3 - awaiting final JSON",
+            (StreamMode::Streaming, true) => "Running iperf3 - interval events",
+            (StreamMode::Streaming, false) => "Running iperf3 - actual interval events",
+        }
+    }));
+    lines.push(Line::from(if compact {
+        format!(
+            "Elapsed: {:.1}s incl probe; test max {}s",
+            elapsed.as_secs_f64(),
+            runner::RUN_TIMEOUT.as_secs()
+        )
+    } else {
+        format!(
             "Elapsed: {:.1} s (includes capability probe; test timeout: {} s)",
             elapsed.as_secs_f64(),
             runner::RUN_TIMEOUT.as_secs()
-        )),
-    ];
+        )
+    }));
     let chart_visible = !stopping
         && mode == StreamMode::Streaming
         && !samples.is_empty()
@@ -455,17 +472,23 @@ fn draw_running(
     } else {
         match mode {
             StreamMode::Probing => lines.push(Line::from("No test connected yet.")),
-            StreamMode::Classic => lines.push(Line::from(
-                "No live rate available with classic iperf3 JSON.",
-            )),
+            StreamMode::Classic => lines.push(Line::from(if compact {
+                "No live rate; classic JSON."
+            } else {
+                "No live rate available with classic iperf3 JSON."
+            })),
             StreamMode::Streaming => {
                 if let Some(last) = samples.last() {
                     lines.push(Line::styled(
-                        format!(
-                            "Latest interval avg: #{} {} Mbps (client)",
-                            last.index,
-                            metric(last.mbps)
-                        ),
+                        if compact {
+                            format!("Client avg: #{} {} Mbps", last.index, metric(last.mbps))
+                        } else {
+                            format!(
+                                "Latest interval avg: #{} {} Mbps (client)",
+                                last.index,
+                                metric(last.mbps)
+                            )
+                        },
                         highlight,
                     ));
                     lines.push(Line::from(format!(
@@ -473,7 +496,11 @@ fn draw_running(
                         samples.len()
                     )));
                 } else {
-                    lines.push(Line::from("Waiting for first actual interval event."));
+                    lines.push(Line::from(if compact {
+                        "Waiting for first actual interval."
+                    } else {
+                        "Waiting for first actual interval event."
+                    }));
                 }
             }
         }
@@ -485,8 +512,11 @@ fn draw_running(
     }));
     let block = Block::default().borders(Borders::ALL);
     if chart_visible {
-        let [status, chart] =
-            Layout::vertical([Constraint::Length(9), Constraint::Min(0)]).areas(frame.area());
+        let [status, chart] = Layout::vertical([
+            Constraint::Length(if compact { 10 } else { 9 }),
+            Constraint::Min(0),
+        ])
+        .areas(frame.area());
         frame.render_widget(Paragraph::new(lines).block(block), status);
         let max = samples.iter().map(|s| s.mbps).fold(0.0_f64, f64::max);
         let chart_max = if max > 0.0 { max } else { 1.0 };
@@ -803,6 +833,59 @@ mod tests {
         assert!(small_live.contains("#4  130.00 Mbps"), "{small_live}");
         assert!(!small_live.contains("OFFLINE FIXTURE"));
         let _very_small = render_state(&s, 8, 3);
+    }
+    #[test]
+    fn compact_direction_and_provenance_are_unclipped_in_running_and_results() {
+        let samples = [Sample {
+            index: 1,
+            mbps: 2.5,
+        }];
+        for direction in [Direction::Upload, Direction::Download] {
+            let mut t = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            t.draw(|f| {
+                draw_running(
+                    f,
+                    (65535, direction),
+                    Duration::from_secs(1),
+                    false,
+                    true,
+                    StreamMode::Streaming,
+                    &samples,
+                )
+            })
+            .unwrap();
+            let running = screen(&t);
+            assert!(
+                running.contains("LOCAL LOOPBACK: 127.0.0.1:65535"),
+                "{running}"
+            );
+            assert!(running.contains(direction.label()), "{running}");
+            assert!(running.contains(direction.flow()), "{running}");
+            assert!(
+                running.contains("Elapsed: 1.0s incl probe; test max 8s"),
+                "{running}"
+            );
+            assert!(running.contains("Client avg: #1 2.50 Mbps"), "{running}");
+            assert!(running.contains("provisional"), "{running}");
+            assert!(
+                running.contains("Esc: cancel/back | q/Ctrl-C: quit"),
+                "{running}"
+            );
+
+            let mut state = state();
+            state.source = Source::Loopback(65535, direction);
+            let result = render_state(&state, 40, 12);
+            assert!(result.contains("LIVE LOOPBACK 127.0.0.1:65535"), "{result}");
+            assert!(result.contains(direction.label()), "{result}");
+            assert!(result.contains(direction.flow()), "{result}");
+            assert!(result.contains("not internet speed"), "{result}");
+            assert!(result.contains("118.00 Mbps (sender)"), "{result}");
+            assert!(
+                result.contains("Client intervals: 5 | page 1/2"),
+                "{result}"
+            );
+            assert!(result.contains("#4  130.00 Mbps"), "{result}");
+        }
     }
     #[test]
     fn plot_uses_original_page_indices_and_one_scale_across_pages() {
