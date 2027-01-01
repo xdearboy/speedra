@@ -888,9 +888,13 @@ pub fn interactive(
     signal: Arc<AtomicBool>,
     profile_file: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Caller has already validated TTY. Configuration is read-only and a
-    // malformed/unavailable store cannot prevent manual local tests.
-    let mut menu = Menu::with_profiles(crate::profiles::read_menu(profile_file));
+    // Caller has already validated TTY. Configuration only writes on an
+    // explicitly confirmed profile save; malformed data cannot block manual tests.
+    let mut store = crate::profiles::read_menu(profile_file);
+    let mut menu = Menu::with_profiles(match &store {
+        Ok(store) => Ok(store.profiles.clone()),
+        Err(_) => Err("profile store unavailable".into()),
+    });
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     loop {
@@ -920,6 +924,15 @@ pub fn interactive(
         match menu.event(event, size.width, size.height) {
             Action::None => {}
             Action::Quit => return Ok(()),
+            Action::SaveProfile => {
+                if let Some(profile) = menu.pending_profile() {
+                    let saved = match store.as_mut() {
+                        Ok(store) => store.save(profile).ok().map(|()| store.profiles.clone()),
+                        _ => None,
+                    };
+                    menu.finish_save(saved);
+                }
+            }
             Action::Offline => {
                 let stats = parser::parse(include_bytes!("../fixtures/offline.json"))?;
                 if results(&mut terminal, stats, Source::Offline, Some(&signal), true)?

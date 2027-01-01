@@ -75,7 +75,7 @@ impl Default for Database {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name == name.trim()
         && name.len() <= 256
@@ -204,13 +204,17 @@ fn parent(path: &Path) -> Result<&Path> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new(".")))
 }
-fn replace(path: &Path, db: &Database, expected: Option<&[u8]>) -> Result<()> {
+fn encode(db: &Database) -> Result<Vec<u8>> {
     validate(db)?;
     let mut bytes = serde_json::to_vec_pretty(db)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_BYTES {
         return Err("profile file exceeds 128 KiB".into());
     }
+    Ok(bytes)
+}
+fn replace(path: &Path, db: &Database, expected: Option<&[u8]>) -> Result<()> {
+    let bytes = encode(db)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent(path)?)?;
     tmp.write_all(&bytes)?;
     tmp.flush()?;
@@ -376,13 +380,60 @@ pub fn parse(args: &[OsString]) -> std::result::Result<Command, &'static str> {
     };
     Ok(Command { path, op })
 }
-/// Validated, read-only snapshot loaded only by the TTY menu.
-pub(crate) fn read_menu(path: Option<&Path>) -> Result<Vec<Profile>> {
+/// Validated snapshot loaded only by the TTY menu; writes require an explicit
+/// save action and must match exactly the bytes the user reviewed.
+pub(crate) struct MenuStore {
+    path: PathBuf,
+    expected: Option<Vec<u8>>,
+    pub(crate) profiles: Vec<Profile>,
+}
+impl MenuStore {
+    pub(crate) fn save(&mut self, profile: Profile) -> Result<()> {
+        if profile.port == 0 || !valid_name(&profile.name) {
+            return Err("invalid profile".into());
+        }
+        // Check before mkdir/lock as well as under the cooperating writer lock.
+        if read_file(&self.path, true)? != self.expected {
+            return Err("profile file changed; reopen menu before saving".into());
+        }
+        fs::create_dir_all(parent(&self.path)?)?;
+        let _lock = Lock::acquire(&self.path)?;
+        let (mut db, bytes) = load(&self.path)?;
+        if bytes != self.expected {
+            return Err("profile file changed; reopen menu before saving".into());
+        }
+        let changed = if let Some(old) = db.profiles.iter_mut().find(|p| p.port == profile.port) {
+            let changed = *old != profile;
+            *old = profile;
+            changed
+        } else {
+            if db.profiles.len() >= MAX_PROFILES {
+                return Err("profile limit reached".into());
+            }
+            db.profiles.push(profile);
+            true
+        };
+        if changed {
+            let written = encode(&db)?;
+            replace(&self.path, &db, bytes.as_deref())?;
+            self.expected = Some(written);
+        }
+        // Refresh from the validated database we just wrote while holding lock.
+        self.profiles = db.profiles;
+        Ok(())
+    }
+}
+pub(crate) fn read_menu(path: Option<&Path>) -> Result<MenuStore> {
     let path = match path {
         Some(path) => path.to_owned(),
         None => resolve_path(Platform::current()?, |key| env::var_os(key))?,
     };
-    Ok(load(&path)?.0.profiles)
+    let (db, expected) = load(&path)?;
+    Ok(MenuStore {
+        path,
+        expected,
+        profiles: db.profiles,
+    })
 }
 
 fn profile_line(p: &Profile) -> String {
@@ -711,6 +762,27 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), after);
         assert!(import(&v1, &v1, true).is_err());
         assert_eq!(fs::read(&v1).unwrap(), source);
+    }
+    #[test]
+    fn menu_store_explicit_save_rename_and_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = test_path(&dir);
+        let mut menu = read_menu(Some(&path)).unwrap();
+        assert!(!path.parent().unwrap().exists());
+        menu.save(profile(5201, "Initial")).unwrap();
+        assert_eq!(menu.profiles, [profile(5201, "Initial")]);
+        let mut stale = read_menu(Some(&path)).unwrap();
+        menu.save(profile(5201, "Renamed")).unwrap();
+        assert_eq!(menu.profiles, [profile(5201, "Renamed")]);
+        let before = fs::read(&path).unwrap();
+        assert!(stale.save(profile(5201, "Stale")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(menu.save(profile(5202, "bad\n")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(&path, b"broken").unwrap();
+        assert!(menu.save(profile(5202, "New")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        assert!(read_menu(Some(&path)).is_err());
     }
     #[test]
     fn import_capacity_and_strict_cli() {

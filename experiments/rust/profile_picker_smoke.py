@@ -196,11 +196,12 @@ def tiny_gate(path, env, log):
             os.waitpid(pid,0)
         os.close(fd)
 
-with tempfile.TemporaryDirectory() as temp:
-    root = Path(temp)
-    log = root / "iperf-calls"
-    fake = root / "iperf3"
-    fake.write_text(f"#!{sys.executable}\n" + """import os,json,sys
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        log = root / "iperf-calls"
+        fake = root / "iperf3"
+        fake.write_text(f"#!{sys.executable}\n" + """import os,json,sys
 args=sys.argv[1:]
 with open(os.environ['PICKER_LOG'],'a') as f: print(json.dumps(args), file=f)
 if args == ['--help']:
@@ -210,32 +211,32 @@ data=json.load(open(os.environ['PICKER_FIXTURE']))
 data['start']={'test_start':{'reverse':0}}
 print(json.dumps(data))
 """)
-    fake.chmod(0o700)
-    env = dict(os.environ, TERM="xterm-256color", PATH=str(root), PICKER_LOG=str(log), PICKER_FIXTURE=fixture)
-    env.update({key:str(root / key) for key in ["HOME","XDG_CONFIG_HOME","LOCALAPPDATA","USERPROFILE"]})
-    good = root/"good.json"
-    good.write_text(json.dumps({"version":1,"profiles":[{"port":6201,"name":"Alpha"},{"port":6202,"name":"Beta"}]+[
-        {"port":6300+i,"name":"界"*64} for i in range(10)]}))
-    old = good.read_bytes()
-    launch(good,env,True,log)
-    assert good.read_bytes() == old
-    log.unlink()
-    tiny_gate(good,dict(env,PICKER_EXPECT_PORT="6201"),log)
-    assert good.read_bytes() == old
-    log.unlink()
-    bad = root/"SECRET_MARKER.json"
-    bad.write_text('{"version":1,"profiles":[{"port":0,"name":"SECRET_MARKER"}]}')
-    bad_old = bad.read_bytes()
-    launch(bad,env,False,log)
-    assert bad.read_bytes() == bad_old and not log.exists()
-    non_tty = subprocess.run([binary,"--interactive","--profile-file",str(bad)],env=env,capture_output=True,timeout=3)
-    assert non_tty.returncode != 0 and b"TTY" in non_tty.stderr and b"SECRET_MARKER" not in non_tty.stderr
-    # Malformed default must not interfere with help/fixture/version modes.
-    default = root/"XDG_CONFIG_HOME"/"speedra-rust"/"profiles.json"
-    default.parent.mkdir(parents=True)
-    default.write_bytes(bad_old)
-    for args in [["--help"],["--version"],["--fixture",fixture,"--plain"]]:
-        result = subprocess.run([binary,*args],env=env,capture_output=True,timeout=3)
-        assert result.returncode == 0 and b"SECRET_MARKER" not in result.stderr
-    assert default.read_bytes() == bad_old and not log.exists()
-print("Profile picker PTY: F2/selection/Enter-noop/Space/apply/explicit start, tiny resize gate, warning, restore and read-only PASS")
+        fake.chmod(0o700)
+        env = dict(os.environ, TERM="xterm-256color", PATH=str(root), PICKER_LOG=str(log), PICKER_FIXTURE=fixture)
+        env.update({key:str(root / key) for key in ["HOME","XDG_CONFIG_HOME","LOCALAPPDATA","USERPROFILE"]})
+        good = root/"good.json"
+        good.write_text(json.dumps({"version":1,"profiles":[{"port":6201,"name":"Alpha"},{"port":6202,"name":"Beta"}]+[
+            {"port":6300+i,"name":"界"*64} for i in range(10)]}))
+        old = good.read_bytes()
+        launch(good,env,True,log)
+        assert good.read_bytes() == old
+        log.unlink()
+        tiny_gate(good,dict(env,PICKER_EXPECT_PORT="6201"),log)
+        assert good.read_bytes() == old
+        log.unlink()
+        bad = root/"SECRET_MARKER.json"
+        bad.write_text('{"version":1,"profiles":[{"port":0,"name":"SECRET_MARKER"}]}')
+        bad_old = bad.read_bytes()
+        launch(bad,env,False,log)
+        assert bad.read_bytes() == bad_old and not log.exists()
+        non_tty = subprocess.run([binary,"--interactive","--profile-file",str(bad)],env=env,capture_output=True,timeout=3)
+        assert non_tty.returncode != 0 and b"TTY" in non_tty.stderr and b"SECRET_MARKER" not in non_tty.stderr
+        # Malformed default must not interfere with help/fixture/version modes.
+        default = root/"XDG_CONFIG_HOME"/"speedra-rust"/"profiles.json"
+        default.parent.mkdir(parents=True)
+        default.write_bytes(bad_old)
+        for args in [["--help"],["--version"],["--fixture",fixture,"--plain"]]:
+            result = subprocess.run([binary,*args],env=env,capture_output=True,timeout=3)
+            assert result.returncode == 0 and b"SECRET_MARKER" not in result.stderr
+        assert default.read_bytes() == bad_old and not log.exists()
+    print("Profile picker PTY: F2/selection/Enter-noop/Space/apply/explicit start, tiny resize gate, warning, restore and read-only PASS")

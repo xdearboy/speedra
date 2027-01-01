@@ -21,6 +21,7 @@ pub enum Action {
     Offline,
     Loopback(u16, Direction),
     Both(u16),
+    SaveProfile,
     Quit,
 }
 
@@ -37,6 +38,16 @@ struct Picker {
     page_size: usize,
 }
 
+#[derive(Debug)]
+struct Editor {
+    port: u16,
+    name: String,
+    old_name: Option<String>,
+    invalid: bool,
+    confirm: bool,
+    confirm_visible: bool,
+}
+
 fn usable_viewport(width: u16, height: u16) -> bool {
     width >= 40 && height >= 12
 }
@@ -51,6 +62,7 @@ pub struct Menu {
     profiles: Vec<Profile>,
     profile_warning: bool,
     picker: Option<Picker>,
+    editor: Option<Editor>,
     selected_name: Option<String>,
     rendered_usable: bool,
 }
@@ -67,6 +79,7 @@ impl Default for Menu {
             profiles: Vec::new(),
             profile_warning: false,
             picker: None,
+            editor: None,
             selected_name: None,
             rendered_usable: false,
         }
@@ -105,6 +118,227 @@ impl Menu {
                 ..Self::default()
             },
         }
+    }
+
+    fn open_editor(&mut self) {
+        if self.profile_warning {
+            self.notice("Profiles unavailable; cannot save.");
+            return;
+        }
+        let Some(port) = parse_port(&self.port).filter(|_| !self.invalid_edit) else {
+            self.notice("Valid port required before saving.");
+            return;
+        };
+        let old_name = self
+            .profiles
+            .iter()
+            .find(|p| p.port == port)
+            .map(|p| p.name.clone());
+        self.editor = Some(Editor {
+            port,
+            name: old_name.clone().unwrap_or_default(),
+            old_name,
+            invalid: false,
+            confirm: false,
+            confirm_visible: false,
+        });
+        self.notice.clear();
+    }
+
+    fn editor_key(&mut self, key: KeyEvent) -> Action {
+        if key.kind != KeyEventKind::Press {
+            return Action::None;
+        }
+        if key.code == KeyCode::Esc {
+            self.editor = None;
+            self.notice("Save cancelled.");
+            return Action::None;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        let editor = self.editor.as_mut().expect("editor open");
+        if editor.confirm {
+            // Require a freshly rendered confirmation and a separate explicit
+            // key; Enter, paste, and selection can never save or start.
+            if key.code == KeyCode::F(5) && editor.confirm_visible {
+                return Action::SaveProfile;
+            }
+            if key.code == KeyCode::F(4) {
+                editor.confirm = false;
+                editor.confirm_visible = false;
+            }
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::F(4) if !editor.invalid && crate::profiles::valid_name(&editor.name) => {
+                editor.confirm = true;
+                editor.confirm_visible = false;
+            }
+            KeyCode::Backspace => {
+                editor.name.pop();
+                editor.invalid = false;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.name.clear();
+                editor.invalid = false;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !editor.invalid =>
+            {
+                let mut candidate = editor.name.clone();
+                candidate.push(c);
+                // Allow an intermediate trailing space while typing, but
+                // validation on review still rejects outer whitespace.
+                if (crate::profiles::valid_name(&candidate)
+                    || (c == ' ' && crate::profiles::valid_name(candidate.trim_end_matches(' '))))
+                    && candidate.chars().count() <= 64
+                    && candidate.len() <= 256
+                {
+                    editor.name = candidate;
+                } else {
+                    editor.invalid = true;
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn editor_paste(&mut self, text: String) {
+        let editor = self.editor.as_mut().expect("editor open");
+        if editor.confirm {
+            return;
+        }
+        if !editor.invalid && crate::profiles::valid_name(&text) {
+            editor.name = text;
+        } else {
+            editor.invalid = true;
+        }
+    }
+
+    pub fn pending_profile(&self) -> Option<Profile> {
+        let editor = self.editor.as_ref()?;
+        (editor.confirm
+            && editor.confirm_visible
+            && !editor.invalid
+            && crate::profiles::valid_name(&editor.name))
+        .then(|| Profile {
+            port: editor.port,
+            name: editor.name.clone(),
+        })
+    }
+
+    pub fn finish_save(&mut self, result: Option<Vec<Profile>>) {
+        let Some(profile) = self.pending_profile() else {
+            return;
+        };
+        self.editor = None;
+        if let Some(profiles) = result {
+            self.profiles = profiles;
+            self.selected_name = Some(profile.name);
+            self.notice("Profile saved. No test started.");
+        } else {
+            self.notice("Save failed; restart menu to reload.");
+        }
+    }
+
+    fn draw_editor(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        let editor = self.editor.as_mut().expect("editor open");
+        editor.confirm_visible = editor.confirm && usable_viewport(area.width, area.height);
+        if !usable_viewport(area.width, area.height) {
+            frame.render_widget(
+                Paragraph::new("Resize to 40x12 | Esc back").wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
+        let [title, endpoint, old, name, status, help] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+            Constraint::Length(2),
+        ])
+        .areas(area);
+        let highlight = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        frame.render_widget(
+            Paragraph::new(if editor.confirm {
+                "CONFIRM PROFILE SAVE"
+            } else {
+                "EDIT LOCAL PROFILE"
+            })
+            .style(highlight),
+            title,
+        );
+        frame.render_widget(
+            Paragraph::new(format!("127.0.0.1:{}", editor.port)),
+            endpoint,
+        );
+        frame.render_widget(
+            Paragraph::new(if let Some(old) = &editor.old_name {
+                format!(
+                    "Rename from: {}",
+                    clip(old, usize::from(area.width).saturating_sub(13))
+                )
+            } else {
+                "New saved profile".into()
+            }),
+            old,
+        );
+        let mut lines = vec![Line::from("Name:")];
+        let mut current = String::new();
+        for ch in editor.name.chars() {
+            let mut candidate = current.clone();
+            candidate.push(ch);
+            if Line::from(candidate.as_str()).width() > usize::from(name.width) {
+                lines.push(Line::from(std::mem::take(&mut current)));
+            }
+            current.push(ch);
+        }
+        lines.push(Line::from(if current.is_empty() {
+            "_".to_owned()
+        } else {
+            current
+        }));
+        let full_name_visible = lines.len() <= usize::from(name.height);
+        editor.confirm_visible &= full_name_visible;
+        frame.render_widget(Paragraph::new(lines), name);
+        let valid = !editor.invalid && crate::profiles::valid_name(&editor.name);
+        frame.render_widget(
+            Paragraph::new(if editor.confirm && !full_name_visible {
+                "Resize to see full name; no save."
+            } else if editor.confirm {
+                "No network traffic; file write only."
+            } else if valid {
+                "Name ready for review."
+            } else {
+                "1-64 plain chars; correct invalid edit."
+            })
+            .style(Style::default().fg(Color::Yellow)),
+            status,
+        );
+        frame.render_widget(
+            Paragraph::new(if editor.confirm {
+                vec![
+                    Line::from("F5: save (confirmed) | F4: edit"),
+                    Line::from("Esc: cancel | Enter never starts"),
+                ]
+            } else {
+                vec![
+                    Line::from("F4: review | BS/Ctrl-U: edit"),
+                    Line::from("Esc: cancel | Enter never starts"),
+                ]
+            }),
+            help,
+        );
     }
 
     fn picker_key(&mut self, key: KeyEvent) -> Action {
@@ -241,7 +475,13 @@ impl Menu {
             // Keep escape/back/quit available on an unreadable viewport; all
             // other key/paste operations, even Enter/Space/F2, are inert.
             return match event {
-                Event::Key(key) if crate::ui::quit_key(key) => self.key(key),
+                Event::Key(key) if crate::ui::quit_key(key) => {
+                    if self.editor.is_some() && key.code == KeyCode::Char('q') {
+                        Action::Quit
+                    } else {
+                        self.key(key)
+                    }
+                }
                 _ => Action::None,
             };
         }
@@ -249,6 +489,16 @@ impl Menu {
     }
 
     fn apply_event(&mut self, event: Event) -> Action {
+        if self.editor.is_some() {
+            return match event {
+                Event::Key(key) => self.editor_key(key),
+                Event::Paste(text) => {
+                    self.editor_paste(text);
+                    Action::None
+                }
+                _ => Action::None,
+            };
+        }
         if self.picker.is_some() {
             return match event {
                 Event::Key(key) => self.key(key),
@@ -281,6 +531,9 @@ impl Menu {
         if key.kind != KeyEventKind::Press {
             return Action::None;
         }
+        if self.editor.is_some() {
+            return self.editor_key(key);
+        }
         if self.picker.is_some() {
             if key.code != KeyCode::Esc && crate::ui::quit_key(key) {
                 return Action::Quit;
@@ -291,6 +544,7 @@ impl Menu {
             return Action::Quit;
         }
         match key.code {
+            KeyCode::F(3) if self.choice == Choice::Loopback => self.open_editor(),
             KeyCode::F(2) => {
                 self.picker = Some(Picker {
                     selected: 0,
@@ -385,6 +639,10 @@ impl Menu {
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         self.rendered_usable = usable_viewport(area.width, area.height);
+        if self.editor.is_some() {
+            self.draw_editor(frame);
+            return;
+        }
         if self.picker.is_some() {
             self.draw_picker(frame);
             return;
@@ -513,7 +771,7 @@ impl Menu {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from("Up/Down/Tab: select | Enter: start"),
-                Line::from("Left/Right: direction | q/Esc: quit"),
+                Line::from("Left/Right: dir | F3: save | q/Esc"),
             ])
             .style(muted),
             help,
@@ -615,6 +873,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn editor_requires_rendered_confirmation_and_never_starts() {
+        let mut menu = Menu::with_profiles(Ok(vec![Profile {
+            port: 5201,
+            name: "Old".into(),
+        }]));
+        menu.key(key(KeyCode::F(3)));
+        assert!(menu.editor.is_none());
+        menu.key(key(KeyCode::Down));
+        menu.key(key(KeyCode::F(3)));
+        assert_eq!(
+            menu.editor.as_ref().unwrap().old_name.as_deref(),
+            Some("Old")
+        );
+        assert_eq!(menu.key(key(KeyCode::Enter)), Action::None);
+        menu.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        menu.apply_event(Event::Paste("New Name".into()));
+        assert_eq!(menu.key(key(KeyCode::F(5))), Action::None);
+        menu.key(key(KeyCode::F(4)));
+        assert_eq!(menu.key(key(KeyCode::F(5))), Action::None);
+        assert!(menu.pending_profile().is_none());
+        let mut t = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        t.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(
+            menu.event(Event::Key(key(KeyCode::Enter)), 40, 12),
+            Action::None
+        );
+        assert_eq!(
+            menu.event(Event::Key(key(KeyCode::F(5))), 35, 10),
+            Action::None
+        );
+        t.draw(|f| menu.draw(f)).unwrap();
+        assert_eq!(
+            menu.event(Event::Key(key(KeyCode::F(5))), 40, 12),
+            Action::SaveProfile
+        );
+        let p = menu.pending_profile().unwrap();
+        assert_eq!(p.name, "New Name");
+        menu.finish_save(Some(vec![p]));
+        assert!(menu.editor.is_none());
+        assert_eq!(menu.selected_name.as_deref(), Some("New Name"));
+        assert_eq!(
+            menu.key(key(KeyCode::Enter)),
+            Action::Loopback(5201, Direction::Upload)
+        );
+        menu.key(key(KeyCode::F(3)));
+        menu.apply_event(Event::Paste("bad\nname".into()));
+        menu.key(key(KeyCode::F(4)));
+        assert!(!menu.editor.as_ref().unwrap().confirm);
+        assert_eq!(menu.key(key(KeyCode::Esc)), Action::None);
+        assert!(menu.editor.is_none());
+    }
     #[test]
     fn picker_is_read_only_until_space_then_main_enter_is_separate() {
         let profiles = vec![

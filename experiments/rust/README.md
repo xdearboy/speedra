@@ -156,11 +156,11 @@ servers (Python 3 on Linux/macOS, iperf3 installed):
 python3 loopback_smoke.py      # includes menu cancel/repeat, dual/partial and dual PTY
 ```
 
-## Saved local profiles (CLI and read-only TUI picker)
+## Saved local profiles (CLI, TUI picker and editor)
 
-Profiles are maintained independently of v1. Profile management (save/import)
-remains explicit CLI-only; the interactive menu reads a validated snapshot
-and never writes configuration. No profile operation launches iperf3,
+Profiles are maintained independently of v1. Import remains explicit CLI-only;
+the interactive menu reads a validated snapshot and writes only on an explicit
+confirmed save. No profile operation launches iperf3,
 opens a connection, does DNS, or automatically starts any test. CLI select
 prints a local port for a separate, explicit `--loopback` command.
 
@@ -176,6 +176,16 @@ Below that minimum, editing, applying, navigating, and starting are disabled
 until a usable frame is rendered; Esc/back and quit still work.
 A malformed/unreadable store shows a bounded generic warning and leaves
 manual mode available, without exposing raw config or path contents.
+With Own loopback selected and a valid port, **F3** opens the local profile
+editor to add a name or rename the profile for that port. Type or paste a
+valid name (Backspace/Ctrl-U to edit), **F4** reviews the exact new name and
+port, then a separate **F5** confirms save. Esc cancels; Enter never starts
+anything while editing or reviewing. This does not change direction or
+delete profiles. Existing names require the same explicit confirmation before
+replacement; after a successful save the picker refreshes. If configuration
+changes since menu startup/last save or becomes unreadable, save fails without
+overwriting; restart the menu to reload it.
+
 The profile snapshot is loaded only when entering the TTY interactive path
 (not help/version/fixture/plain/direct loopback). For an explicit alternate
 file use `--interactive --profile-file FILE`; selection does not persist
@@ -192,6 +202,7 @@ anything. The v1 source is never loaded automatically.
 python3 profiles_smoke.py
 ./target/release/speedra-rust --interactive --profile-file /tmp/speedra-test/profiles.json
 python3 profile_picker_smoke.py
+python3 profile_editor_smoke.py  # Unix PTY, temporary profile files only
 ```
 
 Default paths are separate Rust-owned `speedra-rust/profiles.json` under:
@@ -212,7 +223,7 @@ updates the name in place; new ports append. A corrupt, oversized, future
 schema, nonregular or symlinked file is an error, never an empty store to
 overwrite. Missing file reads return empty and do not create files or folders.
 
-Only explicit save/import-apply can write. The writer holds a separate
+Only explicit CLI save/import-apply or the TUI F4/F5 confirmation can write. The writer holds a separate
 create-new lock file (sidecar suffix `.lock`) across the transaction,
 validates existing bytes, then uses a secure same-parent named temporary
 file (0600 on Unix) and flush/sync before atomic replacement. Ordinary
